@@ -37,6 +37,46 @@ import AppKit
         }
 
         let start = event("a","开始","running",100,"正在检查。")
+        let summary = "识别版本 101；调试服务 2；在线 1；型号 B3110；型号 QUEST3S；" + String(repeating:"设备 1；",count:60)
+        func diagnostic(_ message:String, code:String = "USB_DIAGNOSTIC", stage:String = "USB 诊断",
+                        state:String = "recorded") -> TaskRecordEvent {
+            TaskRecordEvent(id:String(repeating:"e",count:32),taskId:start.taskId,category:"连接与配对",
+                task:"刷新设备状态",stage:stage,state:state,code:code,message:message,action:"",
+                at:101,startedAt:100,elapsedMs:1000,terminal:false)
+        }
+        for (code,stage) in [("USB_DIAGNOSTIC","USB 诊断"),("WIFI_DIAGNOSTIC","无线诊断"),
+                             ("PAIR_DIAGNOSTIC","配对诊断"),("SETUP_DIAGNOSTIC","准备诊断"),
+                             ("AUTO_DIAGNOSTIC","重连诊断")] {
+            let row = diagnostic(summary,code:code,stage:stage)
+            precondition(row.safe && row.diagnosticLine.hasSuffix(summary))
+        }
+        for text in [summary+"PB3110EXAMPLE",summary+"12345",summary+"192.168.1.2",summary+"B3110X",
+                     summary+"A7H10EYE3",summary+"\n",summary+String(repeating:"字",count:1024),"不含版本"] {
+            let row = diagnostic(text)
+            precondition(!row.safe && !row.diagnosticLine.contains(text))
+        }
+        precondition(!diagnostic(summary,stage:"发现 USB").safe && !diagnostic(summary,state:"running").safe)
+        precondition(!diagnostic(summary,code:"TASK_STARTED").safe)
+        var observed:[Record] = []
+        precondition(TaskRecordStore.merge([start,diagnostic(summary),event("f","结束","failed",102,"未确认目标",true)],into:&observed))
+        let report = TaskRecordEvent.diagnosticText(observed[0].events!)
+        precondition(report.hasPrefix("VR LinkDesk ") && report.contains(" · macOS\n"))
+        precondition(report.contains(summary) && !report.contains("未确认目标"))
+        precondition(observed[0].logOutcome == "failed" && observed[0].connectionTopic == "USB")
+        let keys = ["在线 1","在线 2"].map { value in
+            ConnectionLogStep(stage:"USB 诊断",state:"recorded",code:"USB_DIAGNOSTIC",
+                              message:"识别版本 101；"+value,action:"").observationKey
+        }
+        precondition(keys[0] != keys[1])
+        let autoKeys = ["是", "否"].map {
+            ConnectionLogStep(stage:"重连诊断",state:"recorded",code:"AUTO_DIAGNOSTIC",
+                message:"识别版本 101；正在退避 " + $0,action:"").observationKey
+        }
+        precondition(autoKeys[0] == autoKeys[1])
+        var automatic = Record(id:UUID(),date:Date(),name:"设备连接状态",result:"已连接",category:"连接与配对")
+        automatic.events = [diagnostic("已连接",code:"WIFI_CONNECTED",stage:"无线连接",state:"succeeded"),
+                            diagnostic(summary,code:"AUTO_DIAGNOSTIC",stage:"重连诊断")]
+        precondition(automatic.connectionTopic == "Wi-Fi")
         var failed = old
         var terminalFailure = event("c","结束","failed",102,"操作未完成。",true)
         terminalFailure = TaskRecordEvent(id:terminalFailure.id,taskId:terminalFailure.taskId,category:"连接与配对",

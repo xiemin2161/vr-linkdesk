@@ -1485,6 +1485,7 @@ class WirelessTests(unittest.TestCase):
                     self.assertEqual(state["connectionLog"][0]["code"], "USB_CONNECTED")
 
     def test_windows_single_headset_with_phone_and_same_brand_accessory(self):
+        import device_flow
         self.usb = True
         self.usb_count = 3
         self.model = "B3110"
@@ -1499,13 +1500,27 @@ class WirelessTests(unittest.TestCase):
                 return "feature:android.hardware.bluetooth"
             return adb(*args)
 
+        captured = []
         with patch.object(self, "adb", side_effect=mixed_adb), \
-             patch.object(wireless, "paired_peer", return_value=None):
+             patch.object(wireless, "paired_peer", return_value=None), \
+             patch.object(wireless.events, "_listener", captured.append), \
+             wireless.events.tracked("连接与配对", "刷新设备状态"):
             state = self.run_mode("status", windows=True)
             self.assertTrue(state["usb"])
             self.assertEqual(state["token"], TOKEN)
             self.assertEqual(state["deviceIdentity"]["model"], "B3110")
             self.assertFalse(state.get("usbChoices"))
+        for rows in (captured, state["connectionLog"]):
+            diagnostics = [r["message"] for r in rows if r["code"] == "USB_DIAGNOSTIC"]
+            self.assertEqual(len(diagnostics), 1)
+            self.assertIn("B3110", diagnostics[0])
+            report = device_flow.diagnostic_report(rows, "0.101.0")
+            summaries = {row["code"]: row["message"] for row in rows if row["code"].endswith("_DIAGNOSTIC")}
+            self.assertEqual(set(summaries), set(device_flow.DIAGNOSTIC_STAGES))
+            for summary in summaries.values():
+                self.assertIn(summary, report)
+            self.assertNotIn(self.serial, report)
+            self.assertNotIn("Pixel", report)
 
     def test_windows_rejects_mixed_marked_and_unmarked_usb(self):
         self.usb = True

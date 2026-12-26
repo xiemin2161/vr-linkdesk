@@ -35,6 +35,16 @@ class PairingIdentityChanged(RuntimeError):
     pass
 
 
+def pair_diagnostic(stage, *, status=None, revision=None, task=None):
+    # Keep raw receipts, addresses, serials and exception text out of shared logs.
+    text = "识别版本 101；" + stage
+    if status is not None:
+        code = str(status) if type(status) is int and 0 <= status <= 9999 else "未知"
+        text += "；状态码：" + code + "；版本标记：" + ("有" if revision else "无")
+    with events.bound(task if task is not None else events.current()):
+        events.step("配对诊断", "recorded", "PAIR_DIAGNOSTIC", text)
+
+
 def paired_device_label(peer):
     profile = (peer or {}).get("deviceIdentity")
     if not isinstance(profile, dict):
@@ -380,6 +390,8 @@ class Session:
             pairing_identity(self.pending, device, server, headset)
             secret = self.pending["token"]
             status, revision = w.pairing_receipt(server, device, self.pin, secret, "PAIRING_STATUS")
+            if self.pairing_task:
+                pair_diagnostic("有线确认回执", status=status, revision=revision, task=self.pairing_task)
             if status == 4 and self.pending.get("replaceExisting"):
                 return False, ""
             if status in (4, 5) and revision:
@@ -433,6 +445,7 @@ class Session:
             return
         if time.monotonic() >= self.deadline:
             if self.pairing_task:
+                pair_diagnostic("等待确认超时", task=self.pairing_task)
                 self.pairing_task.emit("等待头显同意", "failed", "PAIR_CONFIRM_TIMEOUT", "等待本次配对确认超时。",
                                        "保持 USB 连接，在头显内确认后再试。", terminal=True)
             self.close()
@@ -475,6 +488,7 @@ class Session:
         self.pairing_hint = ""
         self.pending = None
         if self.pairing_task:
+            pair_diagnostic("局域网确认完成" if online else "有线确认完成", task=self.pairing_task)
             self.pairing_task.emit("等待头显同意", "succeeded", "PAIR_LAN_CONFIRMED" if online else "PAIR_USB_CONFIRMED",
                                    "通过局域网收到头显确认。" if online else "通过已核验的 USB 收到头显确认。")
             self.pairing_task.finish(message="本次配对已确认。")
@@ -509,10 +523,13 @@ class Session:
         saved = current or self.recover_pending(headset)
         profile = pairing_identity(saved, device, server, headset)
         spatial = w.supports_wireless_setup(device, server, model)
+        pair_diagnostic("开始准备头显助手")
         w.ensure_companion(device, server, headset, spatial)
+        pair_diagnostic("头显助手准备完成")
         _, _, pin = identity()
         secret = saved.get("token") or secrets.token_hex(32)
         status, revision = w.pairing_receipt(server, device, pin, secret, "PAIRING_STATUS")
+        pair_diagnostic("配对状态回执", status=status, revision=revision)
         if not revision:
             raise RuntimeError(w.PAIRING_UPDATE_REQUIRED)
         if status == 4 and not replace_existing:
@@ -520,6 +537,7 @@ class Session:
         if status == 4:
             secret = secrets.token_hex(32)
         if status in (2, 3) and current:
+            pair_diagnostic("旧配对失效；重新配对")
             if current.get("headsetToken") != headset:
                 raise RuntimeError("无法核验旧配对属于这台头显，请连接原头显解除配对。")
             secret = secrets.token_hex(32)
@@ -548,6 +566,7 @@ class Session:
                 if status == 1:
                     pin = w.certificate_pin(HOME / "server.pem")
                     result, revision = w.pairing_receipt(server, device, pin, self.peer["token"], "PAIRING_RELEASE")
+                    pair_diagnostic("解除配对回执", status=result, revision=revision)
                     if result in (1, 2) and revision:
                         return connected
             except (OSError, ValueError, subprocess.SubprocessError):
@@ -589,6 +608,7 @@ class Session:
             bound = self.peer.get("headsetToken") or self.verified_legacy_usb
             if op == "unpair-local" and (not bound or (self.bridge and self.bridge.online())):
                 raise RuntimeError("请核对设备并使用「解除配对」。")
+            pair_diagnostic("仅解除本机配对" if op == "unpair-local" else "开始解除头显配对")
             confirmed = bound if op == "unpair-local" else self.release_headset_pairing(bound)
             w.revoke_pairing(confirmed, self.peer, disconnect=False)
             if self.bridge:
@@ -614,6 +634,7 @@ class Session:
             task.emit("核验 USB", "running", "PAIR_USB_CHECK", "正在核验 USB 头显身份与授权。")
             try:
                 with events.bound(task):
+                    pair_diagnostic("替换配对核验开始" if replaceExisting else "配对核验开始")
                     server, device, host = verified_usb(token)
             except Exception:
                 task.finish("failed", "PAIR_USB_FAILED", "无法核验配对所需的 USB 与局域网。",
@@ -638,6 +659,7 @@ class Session:
                 except RuntimeError as error:
                     task.finish("failed", "PAIR_IDENTITY_CHANGED", str(error))
                     raise
+                pair_diagnostic("有线确认完成", task=task)
                 if self.peer and current == peer:
                     task.finish(message="已核验这台电脑的头显配对。")
                     return "这台电脑已与头显配对。"

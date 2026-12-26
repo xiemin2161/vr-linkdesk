@@ -52,6 +52,11 @@ private enum NetworkSettings {
 
 struct ConnectionLogStep: Decodable {
     let stage, state, code, message, action: String
+
+    var observationKey: String {
+        // Keep transient retry/backoff observations out of the polling key.
+        code != "AUTO_DIAGNOSTIC" && TaskRecordEvent.diagnosticCodes.contains(code) ? code + ":" + message : code
+    }
 }
 
 enum CompanionVersionCheck:String {
@@ -321,15 +326,33 @@ struct TaskRecordEvent: Codable {
         return !left.terminal && right.terminal
     }
 
+    static let diagnosticCodes: Set<String> = ["USB_DIAGNOSTIC", "PAIR_DIAGNOSTIC", "WIFI_DIAGNOSTIC",
+                                               "SETUP_DIAGNOSTIC", "AUTO_DIAGNOSTIC"]
+    private var safeSummary: Bool {
+        guard Self.diagnosticCodes.contains(code), state == "recorded", stage.hasSuffix("诊断"),
+              message.count <= 1024, message.hasPrefix("识别版本 101；") else { return false }
+        // Only fixed model tokens may contain Latin letters. Never copy raw ADB fields.
+        let models = #"(?<=[ ；])(?:B3110|A8110|A8G10|A9210|A7H10(?:EYE)?|PICO4(?:PRO|ULTRA|ENTERPRISE|ULTRAENTERPRISE|E)?|NEO3|QUEST(?:2|3S?|PRO)?)(?=[ ；]|\z)"#
+        let summary = message.replacingOccurrences(of:models,with:"",options:.regularExpression)
+        return summary.range(of:#"[^一-鿿0-9 ；：、]|[0-9]{5}"#,options:.regularExpression) == nil
+    }
+
+    static func diagnosticText(_ events:[Self]) -> String {
+        let version = Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "开发版"
+        return (["VR LinkDesk \(version) · macOS"] + events.filter(\.safe).map(\.diagnosticLine)).joined(separator:"\n")
+    }
+
     var diagnosticLine: String {
         let labels = ["succeeded":"成功","failed":"失败","running":"进行中","cancelled":"已取消","recorded":"记录"]
         let publicCode = code.range(of:#"^[A-Z]{2,16}(?:_{1,2}[A-Z]{2,24}){1,8}$"#,options:.regularExpression) == nil ? "过程记录" : code
-        return "\(labels[state] ?? "记录")　\(publicCode)　\(elapsedMs) 毫秒"
+        let line = "\(labels[state] ?? "记录")　\(publicCode)　\(elapsedMs) 毫秒"
+        return safeSummary ? line + "　" + message : line
     }
 
     var connectionTopic: String? {
         let key = code.hasPrefix("HEADSET_") ? String(code.dropFirst(8)).components(separatedBy:"__")[0] : code
         if key == "WIRELESS_DISCONNECT" || key == "AUTO_PAUSED" { return "Wi-Fi" }
+        if key == "SETUP_DIAGNOSTIC" { return "无线调试" }
         let prefixes = [("PAIR", "配对"), ("UNPAIR", "配对"),
                         ("WIFI_AUTO_", "自动重连"), ("AUTO_", "自动重连"), ("WIFI_PREPARE", "配对"),
                         ("WIRELESS_", "无线调试"), ("ASSISTANT_", "助手"), ("COMPANION_", "助手"),
@@ -339,12 +362,14 @@ struct TaskRecordEvent: Codable {
 
     var safe: Bool {
         let categories = ["连接与配对", "头显日志", "应用管理", "文件管理", "空间管理", "截图与录制", "截图、录屏与投屏", "更新与设置", "其他"]
-        let fields = [task, stage, message, action]
+        let fields = [task, stage, action]
         let sensitive = #"(?i)(https?://|(?:[a-z]:\\\\)|/(?:Users|Volumes|home|data|sdcard)/|\b(?:\d{1,3}\.){3}\d{1,3}\b|\b[a-f0-9]{48,}\b|(?:[a-f0-9]{2}[:-]){5}[a-f0-9]{2})"#
         return id.range(of:#"^[0-9a-f]{32}$"#,options:.regularExpression) != nil &&
             taskId.range(of:#"^[0-9a-f]{32}$"#,options:.regularExpression) != nil &&
             categories.contains(category) && ["running","succeeded","failed","cancelled","recorded"].contains(state) &&
             code.range(of:#"^[A-Z0-9_]{1,64}$"#,options:.regularExpression) != nil &&
+            (Self.diagnosticCodes.contains(code) ? safeSummary :
+                (message.count <= 240 && message.range(of:sensitive,options:.regularExpression) == nil)) &&
             fields.allSatisfy { $0.count <= 240 && $0.range(of:sensitive,options:.regularExpression) == nil } &&
             at.isFinite && startedAt.isFinite && at >= startedAt && elapsedMs >= 0 &&
             (application?.valid ?? true)
@@ -378,7 +403,9 @@ struct Record: Codable, Identifiable {
                      ("无线调试", ["无线调试", "自动开启", "开发者设置"]),
                      ("Wi-Fi", ["Wi-Fi", "断开无线连接"]), ("USB", ["USB"])]
         for (topic, hints) in names where hints.contains(where: { name.contains($0) }) { return topic }
-        return rows.lazy.compactMap(\.connectionTopic).first
+        // A diagnostic is supporting evidence, not the operation's destination.
+        return rows.lazy.filter { !TaskRecordEvent.diagnosticCodes.contains($0.code) }
+            .compactMap(\.connectionTopic).first ?? rows.lazy.compactMap(\.connectionTopic).first
     }
     var failureSummary: String? {
         guard logOutcome == "failed", let events else { return nil }
@@ -2479,7 +2506,7 @@ final class Model: ObservableObject {
 
     private func observeConnection(_ current:Link, refresh:Bool, menu:Bool) {
         guard let steps = current.connectionLog, !steps.isEmpty else { return }
-        let fingerprint = (current.target ?? current.autoToken ?? "") + ":" + steps.map { $0.code }.joined(separator:":")
+        let fingerprint = (current.target ?? current.autoToken ?? "") + ":" + steps.map(\.observationKey).joined(separator:":")
         guard refresh || fingerprint != lastLinkObservation else { return }
         lastLinkObservation = fingerprint
         let task = beginRecordedTask("连接与配对",refresh ? (menu ? "菜单 · 刷新设备状态" : "刷新设备状态") : "设备连接状态")
@@ -5860,7 +5887,7 @@ struct TaskRecordsView: View {
                     }
                     Button("复制诊断信息") {
                         NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(events.map(\.diagnosticLine).joined(separator:"\n"),forType:.string)
+                        NSPasteboard.general.setString(TaskRecordEvent.diagnosticText(events),forType:.string)
                     }
                 }.buttonStyle(.link)
             }.frame(maxWidth:.infinity,alignment:.leading)

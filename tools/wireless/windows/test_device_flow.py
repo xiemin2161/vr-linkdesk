@@ -106,6 +106,37 @@ class WindowsDeviceFlowTests(unittest.TestCase):
         self.assertEqual(device_flow.diagnostic_report(rows), "失败　WIFI_CONNECT_FAILED　420 毫秒")
         self.assertNotIn("SECRET123", device_flow.diagnostic_report([dict(rows[0], code="SECRET123")]))
 
+    def test_export_only_recognized_usb_diagnostic_summary(self):
+        summary = "识别版本 101；调试服务 2；在线 1；设备 1 型号 太空旗舰；原因 04 传输标识重复"
+        row = dict(state="recorded", stage="USB 诊断", code="USB_DIAGNOSTIC", message=summary,
+                   elapsedMs=45, taskId="private", action="192.0.2.1")
+        self.assertEqual(device_flow.diagnostic_report([row]), "记录　USB_DIAGNOSTIC　45 毫秒　" + summary)
+        for suffix in ("192.0.2.1", "设备 12345", "AA:BB:CC:DD:EE:FF", "AB123", "\n", "测" * 1024):
+            self.assertEqual(device_flow.diagnostic_report([dict(row, message=summary + suffix)]),
+                             "记录　USB_DIAGNOSTIC　45 毫秒")
+        for update in (dict(stage="检查"), dict(state="failed"), dict(code="USB_QUERY_FAILED"),
+                       dict(message="用户自定义文本")):
+            candidate = dict(row, **update)
+            self.assertNotIn(candidate["message"], device_flow.diagnostic_report([candidate]))
+
+    def test_all_diagnostic_kinds_include_version_and_only_whole_known_models(self):
+        for code, stage in device_flow.DIAGNOSTIC_STAGES.items():
+            row = dict(state="recorded", stage=stage, code=code, elapsedMs=13)
+            for model in ("B3110", "A7H10EYE", "PICO4ULTRAENTERPRISE", "QUEST3S", "NEO3"):
+                message = f"识别版本 101；设备 1 型号 {model}；型号 {model}"
+                report = device_flow.diagnostic_report([dict(row, message=message)], "0.101.0")
+                self.assertEqual(report.splitlines(), ["VR LinkDesk 0.101.0 · Windows", f"记录　{code}　13 毫秒　{message}"])
+            for model in ("PB3110", "B3110X", "B3110000", "B3110私有", "识别B3110"):
+                message = f"识别版本 101；型号 {model}"
+                self.assertNotIn(model, device_flow.diagnostic_report([dict(row, message=message)]))
+
+    def test_diagnostic_summary_does_not_redirect_log_navigation(self):
+        rows = [dict(task="设备连接状态", state="succeeded", code="WIFI_CONNECTED"),
+                dict(state="recorded", code="USB_DIAGNOSTIC"),
+                dict(state="succeeded", code="CONNECTION_CHECKED")]
+        self.assertEqual(device_flow.log_steps(rows), ["connect"])
+        self.assertEqual(device_flow.log_steps([dict(code="SETUP_DIAGNOSTIC")]), ["wireless"])
+
     def test_reboot_waits_for_service_unless_paused(self):
         for paused, label in ((False, "已开启，等待重连"), (True, "已暂停")):
             view = device_flow.describe(status(usb=False, autoEnabled=True, autoPending=True, autoPaused=paused))

@@ -6397,7 +6397,7 @@ class Assistant(wx.Frame):
                         if state == "failed":
                             control("重新检测", lambda _, key=steps[-1]: self.retry_connection(key))
                     control("复制诊断信息", lambda _, rows=structured:
-                            self.copy_text(device_flow.diagnostic_report(rows), "已复制脱敏诊断信息"))
+                            self.copy_text(device_flow.diagnostic_report(rows, self.current_version), "已复制脱敏诊断信息"))
                     body.Add(actions)
                 row.Add(body, 1, wx.EXPAND)
                 card.SetSizer(wx.BoxSizer(wx.VERTICAL))
@@ -9379,8 +9379,11 @@ class Assistant(wx.Frame):
 
     def log_connection_change(self, previous, current):
         steps = current.get("connectionLog", [])
-        if not steps or (steps == previous.get("connectionLog") and
-                         all(previous.get(key) == current.get(key) for key in ("token", "autoToken"))):
+        # Retry windows alternate even when the actual reconnect state is stable.
+        def snapshot(status):
+            stable = [item for item in status.get("connectionLog") or [] if item.get("code") != "AUTO_DIAGNOSTIC"]
+            return stable, tuple(status.get(key) for key in ("token", "autoToken", "autoEnabled", "autoPaused", "autoPending"))
+        if not steps or snapshot(previous) == snapshot(current):
             return
         task = events.Task("连接与配对", "设备连接状态")
         task.emit("开始", "running", "TASK_STARTED", "正在执行。")

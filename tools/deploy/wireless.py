@@ -1,5 +1,6 @@
 """USB enrollment and verified wireless ADB for PICO and Quest headsets."""
 import argparse
+from contextvars import ContextVar
 import base64
 from contextlib import ExitStack, contextmanager
 from functools import lru_cache
@@ -265,6 +266,11 @@ def confirm_pairing(server, device, pin, secret, *, host=""):
 
 def pairing_status(token, server, device, peer, *, failures=None):
     def failed(reason):
+        _observe("PAIR", "未通过：" + {
+            "SECRET": "本机凭据检查", "IDENTITY": "设备身份核验", "CERTIFICATE": "电脑证书读取",
+            "RECEIPT": "助手回执检查", "REVISION": "回执版本检查", "SDK": "系统能力检查",
+            "MISSING": "助手安装检查", "COMPANION": "助手版本或签名检查",
+        }.get(reason, "配对核验"))
         if failures is not None:
             failures.append(reason)
         return 0
@@ -281,6 +287,7 @@ def pairing_status(token, server, device, peer, *, failures=None):
         pin = certificate_pin(DIRECT_FOLDER / "server.pem")
         stage = "RECEIPT"
         result, revision = pairing_receipt(server, device, pin, secret, "PAIRING_STATUS")
+        _observe("PAIR", "收到有效结果 " + _switch(bool(result)) + " 含版本 " + _switch(bool(revision)))
         if (not result and peer.get("headsetToken") == token
                 and companion_sleeping(device, server)):
             return failed("RECEIPT")
@@ -410,19 +417,24 @@ def supports_new_model(target, server):
 def identity(target, server=None):
     try:
         fields = shell(target, IDENTITY_COMMAND, server=server).splitlines()
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        _usb_note("身份查询" + _failure_type(error))
         raise IdentityUnavailable("无法读取头显身份，请检查调试连接。") from None
     if len(fields) != 5 or fields[-1] != "END":
+        _usb_note("身份字段不完整")
         raise IdentityUnavailable("无法核验头显身份，请检查连接。")
     model, manufacturer, brand, serial, _ = (field.strip() for field in fields)
     family = model_family(model)
     brands = {manufacturer.casefold(), brand.casefold()} - {"", "unknown", "null"}
     pico = bool(brands & PICO_BRANDS)
     quest = bool(brands & QUEST_BRANDS)
+    _usb_note("型号 " + _model_label(model) + " 厂商 " + ("匹配" if (pico and family == "pico") or (quest and family == "quest") else "待核验" if brands else "缺失")
+              + " 序列号有效 " + _switch(serial.casefold() not in ("", "unknown", "null", "0123456789abcdef")))
     message = "未识别到 PICO 或 Quest 头显，请检查型号和授权。"
     if not model or model.casefold() in ("unknown", "null"):
         raise IdentityUnavailable("无法读取设备型号，请检查调试连接。")
     if family == "pico" and model.upper() == "B3110" and not pico:
+        _usb_note("需核对备用厂商字段")
         try:
             vendor = [field.strip().casefold() for field in
                       shell(target, SPACE_PRO_IDENTITY_COMMAND, server=server).splitlines()]
@@ -432,6 +444,7 @@ def identity(target, server=None):
                 and vendor[1] in ("b3110", "pico space pro") and bool(set(vendor[2:4]) & PICO_BRANDS)
                 and vendor[4] == "1")
     if family and not (pico if family == "pico" else quest):
+        _usb_note("型号与厂商不符")
         raise RuntimeError(message)
     if not family:
         if not brands:
@@ -447,6 +460,7 @@ def identity(target, server=None):
         if not renamed and (not (pico or quest) or not supports_new_model(target, server)):
             raise UnsupportedDevice(message)
     if serial.casefold() in ("", "unknown", "null", "0123456789abcdef"):
+        _usb_note("硬件序列号无效")
         raise RuntimeError("无法核验头显序列号。")
     return HeadsetIdentity(manufacturer, brand, model, serial)
 
@@ -488,7 +502,151 @@ def possible_usb(serial):
             and not name.endswith(("." + TLS_SERVICE, "." + LEGACY_SERVICE, "._adb-tls-pairing._tcp")))
 
 
-def _transport_types(server, rows):
+# Diagnostics observe the current selection only. Never log raw ADB output,
+# serials, server addresses, device names, SSIDs, or arbitrary exception text.
+_usb_trace = ContextVar("usb_trace", default=None)
+_observations = ContextVar("connection_observations", default=None)
+_STAGES = {"WIFI": "无线诊断", "SETUP": "准备诊断", "AUTO": "重连诊断", "PAIR": "配对诊断"}
+
+
+def _observe(kind, fact):
+    """Collect fixed facts for passive state and explicit operation logs."""
+    bucket = _observations.get()
+    if bucket is not None:
+        parts = bucket.setdefault(kind, [])
+        if fact in parts or len(parts) >= 20:
+            return
+        parts.append(fact)
+    if events.current():
+        events.step(_STAGES[kind], "recorded", kind + "_DIAGNOSTIC", _diag_text([fact]))
+
+
+def _failure_type(error):
+    if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
+        return "超时"
+    if isinstance(error, subprocess.CalledProcessError):
+        return "命令返回失败"
+    if isinstance(error, OSError):
+        return "系统调用失败"
+    return "结果不可用"
+
+
+def _usb_note(text):
+    trace = _usb_trace.get()
+    if trace is not None:
+        trace.append(text)
+
+
+def _diag_text(parts):
+    # Bound the UI and clipboard cost while preserving the final decision.
+    text = "识别版本 101；" + "；".join(parts)
+    if len(text) > 1024:
+        text = text[:640].rsplit("；", 1)[0] + "；中间记录省略；" + text[-345:].split("；", 1)[-1]
+    return text
+
+
+def _switch(value):
+    return "未知" if value is None else ("是" if value else "否")
+
+
+def _model_label(model):
+    key = re.sub(r"[\s_-]+", "", model.upper())
+    if key in PICO_MODELS:
+        return "B3110" if key == "PICOSPACEPRO" else "NEO3" if "NEO3" in key else key
+    if model_family(model) == "quest":
+        return key[key.index("QUEST"):]
+    return "其他"
+
+
+def probe_usb(routes, query_failed, *, requested=None, view=None):
+    parts = [f"调试服务 {len(routes)}", "查询异常 " + _switch(query_failed)]
+    marker = _usb_trace.set(parts)
+    try:
+        usb, hint = select_usb(routes, query_failed, requested=requested, view=view)
+        parts.append("选中型号 " + _model_label(usb[3]) if usb else "未选中头显")
+        return usb, hint
+    except RuntimeError:
+        parts.append("已停止选择")
+        raise
+    finally:
+        _usb_trace.reset(marker)
+        text = _diag_text(parts)
+        if view is not None:
+            view["usbDiagnostic"] = text
+        events.step("USB 诊断", "recorded", "USB_DIAGNOSTIC", text)
+
+
+
+def _usb_path(server, transport_id):
+    try:
+        path = via(server, "-t", transport_id, "get-devpath")
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return False
+    return bool(re.fullmatch(r"usb:\S+", path, re.I))
+
+
+def _present_usb_serials():
+    """Read present USB device instances only, never historical registry entries."""
+    if not windows:
+        return set()
+    import ctypes
+    try:
+        cm = ctypes.WinDLL("cfgmgr32", winmode=0x800)
+        size = ctypes.c_ulong()
+        flags = 0x101  # CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT
+        if cm.CM_Get_Device_ID_List_SizeW(ctypes.byref(size), "USB", flags) or not 0 < size.value <= 1048576:
+            return set()
+        data = ctypes.create_unicode_buffer(size.value)
+        if cm.CM_Get_Device_ID_ListW("USB", data, size, flags):
+            return set()
+        return {item.rsplit("\\", 1)[-1].casefold() for item in data[:].split("\0")
+                if re.fullmatch(r"USB\\VID_[0-9A-F]{4}&PID_[0-9A-F]{4}\\[^\\&]+", item, re.I)}
+    except (OSError, AttributeError):
+        return set()
+
+
+def _probe_unmarked(server, ids, rows, multiple_usb):
+    # A missing snapshot is not evidence of USB. First exclude unsupported
+    # hardware, then independently prove the transport of each headset.
+    supported = {}
+    excluded = {}
+    for name, tid in ids.items():
+        try:
+            current = identity(name, server)
+        except UnsupportedDevice:
+            _usb_note("跳过不支持的设备")
+            excluded[name] = "UNSUPPORTED"
+            continue
+        except (ValueError, OSError, RuntimeError, subprocess.SubprocessError):
+            _usb_note("候选身份核验失败")
+            continue
+        supported[name] = (tid, getattr(current, "details", {}).get("serial"))
+    _usb_note(f"逐台核验支持头显 {len(supported)}")
+    if not supported:
+        return {}
+    present = _present_usb_serials()
+    local_count = sum(possible_usb(row[0]) for row in rows)
+    proven = {}
+    for name, (tid, hardware) in supported.items():
+        if _usb_path(server, tid):
+            _usb_note("传输路径确认有线")
+        elif hardware and name.casefold() == hardware.casefold() and name.casefold() in present:
+            _usb_note("系统在场设备序列号匹配")
+        elif multiple_usb and local_count == len(ids) == 2:
+            _usb_note("调试服务明确报告两条有线连接")
+        else:
+            continue
+        proven[name] = "USB"
+    if proven:
+        fresh = server_devices(server)
+        if fresh is None or sorted(fresh) != sorted(rows):
+            _usb_note("核验期间连接列表变化")
+            return {}
+        proven.update(excluded)
+    return proven
+
+
+def _transport_types(server, rows, *, fallback=False, multiple_usb=False):
     # Both snapshots must describe the same daemon, serial and transport generation.
     if server is None:
         if any(os.environ.get(name) for name in ("ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_ADDRESS",
@@ -501,13 +659,18 @@ def _transport_types(server, rows):
             continue
         fields = [field.split(":")[1] for field in row if re.fullmatch(r"transport_id:[1-9][0-9]*", field)]
         if len(fields) > 1 or (fields and fields[0] in ids.values()):
+            _usb_note("原因 01 传输标识重复")
             raise RuntimeError(USB_SELECTION_UNCERTAIN)
         if fields:
             ids[row[0]] = fields[0]
     if not ids:
+        _usb_note("缺少传输标识")
         return {}
     raw = _adb_snapshot(server, b"host:track-devices-proto-text")
     if not raw:
+        _usb_note("传输类型快照不可用")
+        if fallback and len(ids) >= 2:
+            return _probe_unmarked(server, ids, rows, multiple_usb)
         return {}
     result = {}
     seen = set()
@@ -515,6 +678,7 @@ def _transport_types(server, rows):
         pairs = re.findall(r"(?m)^\s*(serial|connection_type|transport_id|state): ([^\r\n]+)", block)
         fields = dict(pairs)
         if len(fields) != len(pairs):
+            _usb_note("原因 02 快照字段重复")
             raise RuntimeError(USB_SELECTION_UNCERTAIN)
         serial = fields.get("serial", "")
         if not re.fullmatch(r'"[^"\\]+"', serial):
@@ -525,6 +689,7 @@ def _transport_types(server, rows):
         if serial not in ids or fields.get("state") == "OFFLINE":
             continue
         if serial in seen:
+            _usb_note("原因 03 快照存在重复在线设备")
             raise RuntimeError(USB_SELECTION_UNCERTAIN)
         seen.add(serial)
         if (ids[serial] == fields.get("transport_id") and fields.get("state") == "DEVICE"
@@ -536,30 +701,40 @@ def _transport_types(server, rows):
 def usb_candidates(server, rows):
     # Inactive generations are not selectable. Two live transports with the
     # same adb serial cannot be addressed reliably with adb -s.
+    all_rows = rows
     rows = [row for row in rows if row[1] == "device"]
     names = [row[0] for row in rows if possible_usb(row[0])]
     if len(names) != len(set(names)):
+        _usb_note("原因 04 同一调试服务出现重复设备名")
         raise RuntimeError(USB_SELECTION_UNCERTAIN)
     confirmed = {row[0] for row in rows if possible_usb(row[0])
                  and any(field.startswith("usb:") for field in row)}
     unresolved = set(names) - confirmed
+    _usb_note(f"明确有线 {len(confirmed)} 待确认 {len(unresolved)}")
     if unresolved:
         ambiguous = False
+        multiple_usb = False
         try:
             serial = via(server, "-d", "get-serialno")
+            _usb_note("单设备查询命中候选 " + _switch(serial in unresolved))
             if serial in unresolved:
                 confirmed.add(serial)
                 unresolved.remove(serial)
         except subprocess.CalledProcessError as error:
             detail = str(error.stderr or error.stdout or "").casefold()
             ambiguous = "more than one device" in detail or "more than one usb device" in detail
-        except (OSError, ValueError, subprocess.SubprocessError):
-            pass
+            multiple_usb = "more than one usb device" in detail
+            _usb_note("单设备查询返回多个设备" if ambiguous else "单设备查询命令返回失败")
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            _usb_note("单设备查询" + _failure_type(error))
         if unresolved:
-            transports = _transport_types(server, rows)
+            transports = _transport_types(server, all_rows, fallback=ambiguous and not confirmed,
+                                          multiple_usb=multiple_usb)
+            _usb_note(f"核验确认有线 {list(transports.values()).count('USB')} 网络 {list(transports.values()).count('SOCKET')}")
             confirmed.update(key for key in unresolved if transports.get(key) == "USB")
             unresolved.difference_update(transports)
             if ambiguous and unresolved and not confirmed:
+                _usb_note("原因 05 多条连接且无法核实有线类型")
                 raise RuntimeError(USB_SELECTION_UNCERTAIN)
     return confirmed, unresolved
 
@@ -571,6 +746,7 @@ def _verified_usb(candidates, *, requested=None, view=None):
     details = {}
     sources = set()
     for serial, servers in candidates.items():
+        _usb_note(f"候选设备 {len(servers)} 条路径")
         verified = None
         unsupported = False
         problem = USB_QUERY_FAILED
@@ -578,26 +754,33 @@ def _verified_usb(candidates, *, requested=None, view=None):
             try:
                 current = identity(serial, server)
             except UnsupportedDevice:
+                _usb_note("跳过不支持的设备")
                 unsupported = True
                 continue
             except RuntimeError as error:
                 problem = str(error)
+                _usb_note("身份读取失败" if isinstance(error, IdentityUnavailable) else "身份不符合要求")
                 continue
             except (OSError, ValueError, subprocess.SubprocessError):
                 continue
             token, model = current
+            _usb_note("序列号已核验 " + _model_label(model))
             profile = getattr(current, "details", None)
             if verified and verified != token:
+                _usb_note("原因 06 跨服务硬件身份不一致")
                 raise RuntimeError("同一 USB 序列在多个调试服务中的头显身份不一致，已停止连接。")
             if (server, token) in sources:
+                _usb_note("原因 07 同一服务重复硬件序列号")
                 raise RuntimeError(USB_SELECTION_UNCERTAIN)
             sources.add((server, token))
             verified = token
             devices.setdefault(token, (server, serial, token, model))
             details.setdefault(token, profile)
         if verified and unsupported:
+            _usb_note("原因 08 跨服务支持状态不一致")
             raise RuntimeError(USB_SELECTION_UNCERTAIN)
         if not verified and not unsupported:
+            _usb_note("原因 09 候选设备身份读取或核验失败")
             raise RuntimeError(USB_SELECTION_UNCERTAIN if len(candidates) > 1 else problem)
     if not devices:
         raise UnsupportedDevice("未识别到 PICO 或 Quest 头显，请检查型号和授权。")
@@ -641,9 +824,17 @@ def select_usb(routes, query_failed, *, requested=None, view=None):
     candidates = {}
     unresolved = {}
     states = set()
-    for server, rows in routes.items():
-        states.update(row[1] for row in rows if possible_usb(row[0]))
+    for index, (server, rows) in enumerate(routes.items(), 1):
+        local = [r for r in rows if possible_usb(r[0])]
+        active = [r for r in local if r[1] == "device"]
+        marked = sum(any(f.startswith("usb:") for f in r) for r in active)
+        kind = "默认" if server in (None, 5037) else "其他"
+        _usb_note(f"服务 {index} {kind} 在线 {len(active)} 有线标记 {marked} "
+                  f"未授权 {sum(r[1] in ('no', 'unauthorized', 'authorizing') for r in local)} "
+                  f"离线 {sum(r[1] == 'offline' for r in local)} 网络或模拟器 {len(rows)-len(local)}")
+        states.update(row[1] for row in local)
         confirmed, uncertain = usb_candidates(server, rows)
+        _usb_note(f"确认有线 {len(confirmed)} 类型待定 {len(uncertain)}")
         for serial in uncertain:
             unresolved.setdefault(serial, []).append(server)
         for serial in sorted(confirmed):
@@ -652,6 +843,7 @@ def select_usb(routes, query_failed, *, requested=None, view=None):
         if all(_unsupported_usb(serial, server) for server in unresolved[serial]):
             continue
         if len(candidates.keys() | unresolved.keys()) > 1:
+            _usb_note("原因 10 其他设备传输类型未确认")
             raise RuntimeError(USB_SELECTION_UNCERTAIN)
         raise RuntimeError(USB_QUERY_FAILED)
     if candidates:
@@ -1356,6 +1548,8 @@ def auto_route(token, routes, attempt, tls_endpoint="", *, tls_only=False):
                 model = verify_auto_peer(token, server, transport)
                 if model:
                     return server, transport, endpoint, model, service
+    _observe("WIFI", f"服务发现查询数 {len(discovery_servers)} 加密候选 {sum(c[0] == TLS_SERVICE for c in candidates)}"
+             + f" 普通候选 {sum(c[0] != TLS_SERVICE for c in candidates)} 缓存路径 {len(remembered)}")
     candidates = remembered + candidates
     if not attempt or not candidates:
         return None
@@ -1372,6 +1566,12 @@ def auto_route(token, routes, attempt, tls_endpoint="", *, tls_only=False):
         tried.add((server, endpoint))
         try:
             result = via(server, "connect", endpoint).lower()
+            reply = next((label for marker, label in (
+                ("unauthorized", "尚未授权"), ("authenticate", "认证失败"), ("refused", "连接被拒绝"),
+                ("timed out", "连接超时"), ("no route", "无路由"), ("unreachable", "网络不可达"),
+                ("failed", "连接失败"), ("cannot", "无法连接"), ("connected to", "已连接待核验身份"),
+            ) if marker in result), "返回结果待核验")
+            _observe("WIFI", f"尝试 {len(tried)} " + ("加密" if service == TLS_SERVICE else "普通") + "通道：" + reply)
             if service == TLS_SERVICE and any(
                     reason in result for reason in ("no route", "unreachable")):
                 tls_no_route.setdefault(endpoint, set()).add(server)
@@ -1394,12 +1594,14 @@ def auto_route(token, routes, attempt, tls_endpoint="", *, tls_only=False):
                             via(server, "disconnect", transport)
                         return None
         except subprocess.CalledProcessError as error:
+            _observe("WIFI", f"尝试 {len(tried)} 无线命令返回失败")
             details = b" ".join(value for value in (error.stdout, error.stderr) if isinstance(value, bytes))
             if service == TLS_SERVICE and any(
                     reason in details.lower() for reason in (b"no route", b"unreachable")):
+                _observe("WIFI", "加密通道网络不可达")
                 tls_no_route.setdefault(endpoint, set()).add(server)
-        except (OSError, subprocess.SubprocessError):
-            pass
+        except (OSError, subprocess.SubprocessError) as error:
+            _observe("WIFI", f"尝试 {len(tried)} 无线查询" + _failure_type(error))
     if sys.platform == "darwin":
         for endpoint, failed_servers in tls_no_route.items():
             recovered = recover_paired_tls(token, endpoint, failed_servers)
@@ -1587,7 +1789,9 @@ def configure_wireless(device, server, token, *, approve_network=None):
         "核验头显助手无线调试设置权限", "dumpsys", "package", COMPANION_PACKAGE
     ):
         raise RuntimeError("系统未授予头显助手无线调试设置权限。")
+    _observe("SETUP", "无线调试设置权限核验通过")
     sdk = cmd("读取头显 Android 系统版本", "getprop", "ro.build.version.sdk").strip()
+    _observe("SETUP", "系统接口级别 " + (sdk if re.fullmatch("[0-9]{1,3}", sdk) else "未知"))
     if sdk == "36" and approve_network is not False:
         whitelist = cmd("将头显助手加入电池优化白名单", "cmd", "deviceidle", "whitelist",
                         "+" + COMPANION_PACKAGE)
@@ -1722,6 +1926,10 @@ def ensure_companion(device, server, token, setup, *, automatic=False, registere
 
 
 def _ensure_companion(device, server, token, setup, automatic, registered, wireless=False, check_only=False):
+    def record_state(value):
+        _observe("SETUP", ("无线" if wireless else "有线") + "核验助手：" + {
+            "ready": "版本一致", "update": "需要更新", "missing": "未安装", "newer": "头显版本更高",
+        }.get(value, "无法确认版本或签名"))
     verify_install = verify_update_peer if wireless else verify_wireless_usb
     events.step("核验助手", "running", "COMPANION_CHECK", "正在核验头显助手签名、版本和入口。")
     if identity(device, server)[0] != token or shell(device, "getprop", "ro.adb.secure", server=server) != "1":
@@ -1735,6 +1943,7 @@ def _ensure_companion(device, server, token, setup, automatic, registered, wirel
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             raise RuntimeError("无法核验内置助手的签名或版本，请重新安装桌面端。") from error
         state = inspect_companion(device, server, setup, target_version=target_version)
+        record_state(state)
         if state in ("ready", "update", "missing", "newer"):
             verify_install(device, server, token)
         if check_only and state in ("ready", "update", "missing", "newer"):
@@ -1754,6 +1963,7 @@ def _ensure_companion(device, server, token, setup, automatic, registered, wirel
             return "missing"
     else:
         state = companion_state(device, server, token, setup, refresh=True)
+        record_state(state)
     if check_only or state == "unknown":
         events.step("核验助手", "failed", "COMPANION_UNVERIFIED", "头显助手签名、版本或入口无法核验。",
                     "请检查头显助手是否来自 VR LinkDesk 正式安装包。")
@@ -2460,6 +2670,21 @@ def accept_headset_logs(token, lines):
 
 
 def run(mode, ip=None, *, wifi_target=False, authenticated_peer=None, expected_token=None):
+    observations = {}
+    marker = _observations.set(observations)
+    try:
+        result = _run(mode, ip, wifi_target=wifi_target, authenticated_peer=authenticated_peer,
+                      expected_token=expected_token)
+        if mode == "status" and isinstance(result, dict) and result.get("connectionLog"):
+            for kind, parts in observations.items():
+                result["connectionLog"].insert(-1, dict(stage=_STAGES[kind], state="recorded",
+                    code=kind + "_DIAGNOSTIC", message=_diag_text(parts), action=""))
+        return result
+    finally:
+        _observations.reset(marker)
+
+
+def _run(mode, ip=None, *, wifi_target=False, authenticated_peer=None, expected_token=None):
     if mode in ("prefer-usb", "prefer-wifi"):
         return prefer_connection(mode.removeprefix("prefer-"))
     preferred = "wifi" if wifi_target else connection_mode() if mode in ("status", "target") else "auto"
@@ -2504,7 +2729,7 @@ def run(mode, ip=None, *, wifi_target=False, authenticated_peer=None, expected_t
     if mode == "select-usb" and not re.fullmatch(r"[0-9a-f]{64}", ip or ""):
         raise RuntimeError("请选择当前列表中的头显。")
     try:
-        usb, usb_problem = select_usb(routes, query_failed, requested=ip if mode == "select-usb" else None,
+        usb, usb_problem = probe_usb(routes, query_failed, requested=ip if mode == "select-usb" else None,
                                       view=identity_view)
     except RuntimeError as error:
         code, message, action = usb_diagnostic(str(error))
@@ -2805,6 +3030,9 @@ def run(mode, ip=None, *, wifi_target=False, authenticated_peer=None, expected_t
                 attempt = manual or (enabled and not paused and mode == "status"
                                      and not usb_selection_failed and now >= retry_at)
                 recovery_error = None
+                _observe("AUTO", "手动请求 " + _switch(manual) + " 允许本轮尝试 " + _switch(attempt)
+                         + " 有缓存端点 " + _switch(tls_endpoint) + " 正在退避 " + _switch(now < retry_at)
+                         + " 有线选择异常 " + _switch(usb_selection_failed))
                 trace = reconnect_task(automatic) if attempt and not manual else None
                 if trace and not reconnect_result:
                     trace.emit("验证无线连接", "running", "WIFI_AUTO_START", "正在核验头显无线调试连接。")
@@ -2863,6 +3091,9 @@ def run(mode, ip=None, *, wifi_target=False, authenticated_peer=None, expected_t
                         code, message, action = "WIFI_PAIRING_NOT_VERIFIED", "未能核验头显与本机的配对。", auto_problem
                     if recovery_error is not None:
                         code, message, action = recovery_error.code, recovery_error.message, recovery_error.advice
+                    if code != reconnect_result or (code == "WIFI_AUTO_WAITING" and not automatic.get("waitingTask")):
+                        for kind, parts in (_observations.get() or {}).items():
+                            trace.emit(_STAGES[kind], "recorded", kind + "_DIAGNOSTIC", _diag_text(parts))
                     if code == "WIFI_AUTO_WAITING":
                         if not automatic.get("waitingTask"):
                             trace.emit("等待无线调试", "running", code, message, action)
@@ -2994,7 +3225,8 @@ def run(mode, ip=None, *, wifi_target=False, authenticated_peer=None, expected_t
         transport_id = next((field for row in routes.get(usb_server, []) if device and row[0] == device
                              for field in row[2:] if re.fullmatch(r"transport_id:[1-9][0-9]*", field)), "")
         result = dict(token=known if ready else "", usbSession=f"{usb_server or 5037}/{transport_id}" if device else "", hint=hint, usbHint=usb_problem, mode=preferred,
-                      connectionLog=connection_log(bool(device), usb_problem, online and enrolled, wifi_pending, probe_error),
+                      connectionLog=connection_log(bool(device), usb_problem, online and enrolled, wifi_pending, probe_error,
+                                                   usb_diagnostic_text=identity_view.pop("usbDiagnostic", "")),
                       wifiVerificationPending=wifi_pending,
                       vendor="quest" if "quest" in model.lower() else "pico", usb=bool(device), online=online and enrolled, listening=listening,
                       endpoint="" if revoked else endpoint, live=bool(live_ip) and not revoked, enrolled=enrolled,
@@ -3018,6 +3250,14 @@ def run(mode, ip=None, *, wifi_target=False, authenticated_peer=None, expected_t
                 identity_view["deviceIdentity"] = current
             except (RuntimeError, OSError, subprocess.SubprocessError):
                 pass
+        _observe("SETUP", "有线调试已开启 " + _switch(usb_debugging) + " 助手版本已读取 " + _switch(companion_version)
+                 + " 准备完成 " + _switch(result["wirelessPrepared"]))
+        _observe("PAIR", "本机已登记 " + _switch(enrolled) + " 配对已撤销 " + _switch(revoked)
+                 + " 核验通过 " + _switch(result["pairingVerified"]) + " 等待核验 " + _switch(wifi_pending))
+        _observe("WIFI", "头显无线调试已开启 " + _switch(headset_wifi) + " 无线服务就绪 " + _switch(headset_wireless_ready)
+                 + " 当前地址已获取 " + _switch(live_ip) + " 无线在线 " + _switch(online and enrolled))
+        _observe("AUTO", "自动重连已开启 " + _switch(enabled) + " 已暂停 " + _switch(automatic.get("paused", False))
+                 + " 等待重连 " + _switch(auto_pending))
         result.update(identity_view)
         result["flow"] = device_flow.describe(result)
         return result
@@ -3126,7 +3366,7 @@ def usb_diagnostic(hint):
     return "USB_QUERY_FAILED", "无法核验 USB 头显。", "请检查目标设备的调试连接后重试。"
 
 
-def connection_log(usb, hint, online, pending=False, probe_error=None):
+def connection_log(usb, hint, online, pending=False, probe_error=None, *, usb_diagnostic_text=""):
     """One passive observation for both clients. USB-only commands still require a device."""
     code, message, action = usb_diagnostic(hint or "未检测到 USB 头显。")
     if usb:
@@ -3141,6 +3381,8 @@ def connection_log(usb, hint, online, pending=False, probe_error=None):
              message=probe_error.message if probe_error else "无线调试配对待核验。", action=UNVERIFIED_PAIRING) if pending else
         dict(stage="无线连接", state="succeeded", code="WIFI_CONNECTED" if online else "WIFI_DISCONNECTED",
              message="无线调试已连接。" if online else "无线调试未连接。", action=""),
+        *([dict(stage="USB 诊断", state="recorded", code="USB_DIAGNOSTIC", message=usb_diagnostic_text,
+                action="")] if usb_diagnostic_text else []),
         dict(stage="检查完成", state="failed", code="WIFI_NEEDS_ATTENTION",
              message="无线调试配对待核验。", action=UNVERIFIED_PAIRING) if pending and (not action or waiting) else
         dict(stage="检查完成", state="succeeded", code="CONNECTION_CHECKED",

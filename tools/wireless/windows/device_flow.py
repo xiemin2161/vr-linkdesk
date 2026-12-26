@@ -605,6 +605,8 @@ def _event_step(code):
         return "connect"
     if code == "AUTO_PAUSED":
         return "connect"
+    if code == "SETUP_DIAGNOSTIC":
+        return "wireless"
     return next((key for prefix, key in (
         ("PAIR", "pair"), ("UNPAIR", "pair"),
         ("WIFI_AUTO_", "auto"), ("AUTO_", "auto"), ("WIFI_PREPARE", "pair"),
@@ -632,11 +634,15 @@ def log_steps(rows):
         ("connect", ("Wi-Fi", "断开无线连接")), ("usb", ("USB",))):
         if any(name in title for name in names):
             return [key]
+    diagnostic = None
     for row in reversed(rows):
-        key = _event_step(row.get("code", ""))
-        if key:
+        code = row.get("code", "")
+        key = _event_step(code)
+        if code in DIAGNOSTIC_STAGES:
+            diagnostic = diagnostic or key
+        elif key:
             return [key]
-    return []
+    return [diagnostic] if diagnostic else []
 
 
 def resumable_tasks(entries):
@@ -664,16 +670,34 @@ def failure_summary(rows):
     return " · ".join(v for v in (detail["stage"], detail["message"]) if v)
 
 
-def diagnostic_report(rows):
+DIAGNOSTIC_STAGES = {"USB_DIAGNOSTIC": "USB 诊断", "PAIR_DIAGNOSTIC": "配对诊断",
+                     "WIFI_DIAGNOSTIC": "无线诊断", "SETUP_DIAGNOSTIC": "准备诊断",
+                     "AUTO_DIAGNOSTIC": "重连诊断"}
+_KNOWN_MODEL = re.compile(
+    r"(?<=[ ；])(?:B3110|A8110|A8G10|A9210|A7H10(?:EYE)?|PICO4(?:PRO|ULTRA|ENTERPRISE|ULTRAENTERPRISE|E)?"
+    r"|NEO3|QUEST(?:2|3S?|PRO)?)(?=[ ；]|\Z)")
+
+
+def diagnostic_report(rows, version=None):
     # Deliberately exclude arbitrary text, task ids, addresses and device identifiers.
     labels = {"succeeded": "成功", "failed": "失败", "running": "进行中",
               "cancelled": "已取消", "recorded": "记录"}
-    result = []
+    result = [f"VR LinkDesk {version} · Windows"] if version else []
     for row in rows:
         code = row.get("code", "")
         if not re.fullmatch(r"[A-Z]{2,16}(?:_{1,2}[A-Z]{2,24}){1,8}", code):
             code = "过程记录"
-        result.append(f'{labels.get(row.get("state"), "记录")}　{code}　{int(row.get("elapsedMs", 0))} 毫秒')
+        line = f'{labels.get(row.get("state"), "记录")}　{code}　{int(row.get("elapsedMs", 0))} 毫秒'
+        # Only fixed backend summaries may include text. Remove known, whole
+        # model tokens for validation so arbitrary device names cannot leak.
+        summary = row.get("message")
+        if (code in DIAGNOSTIC_STAGES and row.get("stage") == DIAGNOSTIC_STAGES[code]
+                and row.get("state") == "recorded" and isinstance(summary, str)
+                and len(summary) <= 1024
+                and re.fullmatch(r"识别版本 101；[一-鿿0-9 ；：、]+", _KNOWN_MODEL.sub("型号", summary))
+                and not re.search(r"[0-9]{5}", summary)):
+            line += "　" + summary
+        result.append(line)
     return "\n".join(result)
 
 

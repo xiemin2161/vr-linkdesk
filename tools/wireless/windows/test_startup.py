@@ -172,7 +172,8 @@ class StartupTests(unittest.TestCase):
                                        "compute_device_flow", "render_device_flow", "choose_usb_headset", "update_headset_wireless_hint",
                                        "start_auto_reconnect", "confirm", "is_paired", "is_wireless_prepared",
                                        "set_connection_loading",
-                                       "load_files", "finished", "task_record_contents", "clearable_records"}]
+                                       "load_files", "finished", "task_record_contents", "clearable_records",
+                                       "log_connection_change"}]
         scope = {"wx": wx, "desk": SimpleNamespace(test_awake=Mock()),
                  "events": SimpleNamespace(execute=Mock(), current=Mock(return_value=None), Task=Mock()),
                  "device_flow": device_flow, "GLYPHS": {"wifi.slash": "", "link": "", "link.badge.minus": "", "arrow.clockwise": ""},
@@ -1070,6 +1071,59 @@ class StartupTests(unittest.TestCase):
                 window.start.assert_called_once_with("disconnect")
             else:
                 window.start.assert_not_called()
+
+    def test_usb_diagnostic_is_retained_once_in_manual_and_automatic_records(self):
+        import task_events
+        methods = self.setup_methods(None)
+        summary = "识别版本 101；" + "设备 1 型号 B3110；" * 55 + "原因 04 传输标识重复"
+        diagnostic = dict(code="USB_DIAGNOSTIC", stage="USB 诊断", state="recorded", message=summary, action="")
+        failure = dict(code="USB_SELECTION_UNCERTAIN", stage="USB 发现", state="failed",
+                       message="无法唯一确认目标 USB 头显。", action="检查授权。")
+        status = dict(connectionLog=[failure, diagnostic, dict(failure, stage="检查完成", code="USB_NEEDS_ATTENTION")])
+
+        def read_status(*args):
+            task_events.step(**diagnostic)
+            return status, "", False
+
+        methods.update(events=task_events, monotonic=lambda: 0, request=read_status)
+        for quiet in (True, False):
+            rows = []
+            window = Mock(pending=None, closing=False, file_drag=False, file_picker_open=False,
+                          cleanup=SimpleNamespace(busy=False), reconnect_prompt_open=False,
+                          storage_checked_at=0, live_task_ids=set())
+            with patch.object(task_events, "_listener", rows.append):
+                if quiet:
+                    methods["log_connection_change"](window, {}, status)
+                    methods["log_connection_change"](window, status, status)
+                else:
+                    methods["start"](window, quiet=False)
+                    fn, *args = window.worker.submit.call_args.args
+                    fn(*args)
+            self.assertTrue(all(map(task_events.valid_record, rows)))
+            self.assertTrue(rows[-1]["terminal"])
+            _, _, details, state, _ = methods["task_record_contents"](window, {"events": rows})
+            self.assertEqual(state, "failed")
+            self.assertEqual(details.count("USB 诊断 · " + summary), 1)
+            self.assertEqual(device_flow.diagnostic_report(rows, "0.101.0").count(summary), 1)
+            self.assertEqual(device_flow.log_steps(rows), ["usb"])
+
+    def test_quiet_refresh_ignores_retry_window_but_records_usb_and_auto_changes(self):
+        methods = self.setup_methods(None)
+        log = methods["log_connection_change"]
+        task = methods["events"].Task
+        initial = dict(autoEnabled=True, connectionLog=[
+            dict(code="USB_DIAGNOSTIC", message="识别版本 101；在线 1"),
+            dict(code="AUTO_DIAGNOSTIC", message="识别版本 101；正在退避 是"),
+            dict(code="CONNECTION_CHECKED")])
+        current = dict(initial, connectionLog=[dict(item) for item in initial["connectionLog"]])
+        current["connectionLog"][1]["message"] = "识别版本 101；正在退避 否"
+        log(None, initial, current)
+        task.assert_not_called()
+        log(None, initial, dict(current, autoEnabled=False))
+        task.assert_called_once()
+        current["connectionLog"][0]["message"] = "识别版本 101；在线 2"
+        log(None, initial, current)
+        self.assertEqual(task.call_count, 2)
 
     def test_refresh_reports_usb_failure_without_losing_status(self):
         for code in ("MULTIPLE_USB_HEADSETS", "USB_UNAUTHORIZED", "USB_OFFLINE", "USB_ABSENT"):
