@@ -235,21 +235,25 @@ def wireless_heartbeat(server, device, pin, secret, online):
     return not result.returncode and b"Broadcast completed: result=1" in result.stdout.splitlines()
 
 
-def pairing_receipt(server, device, pin, secret, action, *, host=""):
-    if not all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) for value in (pin, secret)):
-        return 0, ""
+def _paired_broadcast(server, device, pin, secret, action, host=""):
     nonce = os.urandom(32).hex()
     domain = "VRLinkDeskPairingRelease" if action == "PAIRING_RELEASE" else "VRLinkDeskPairingConfirmation"
     payload = f"{domain}/v1\n{pin}\n{nonce}".encode("ascii")
     proof = hmac.new(secret.encode("ascii"), payload, hashlib.sha256).hexdigest()
     if host:
         address(host)
-    result = companion_command(server, device,
+    return companion_command(server, device,
                                f"am broadcast --receiver-foreground --include-stopped-packages "
                                f"-a {COMPANION_PACKAGE}.{action} "
                                f"-n {COMPANION_PACKAGE}/.WirelessHeartbeat --es pin {pin} "
                                f"--es nonce {nonce} --es proof {proof}" + (f" --es host {host}" if host else ""),
                                timeout=4)
+
+
+def pairing_receipt(server, device, pin, secret, action, *, host=""):
+    if not all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) for value in (pin, secret)):
+        return 0, ""
+    result = _paired_broadcast(server, device, pin, secret, action, host)
     if not result.returncode:
         for line in result.stdout.splitlines():
             match = re.fullmatch(rb'Broadcast completed: result=([1-5])'
@@ -961,6 +965,11 @@ def auto_lock(token):
     return file_lock(auto_path(token).with_suffix(".lock"))
 
 
+def valid_tls_port(value):
+    return bool(isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{3,4}", value)
+                and 1024 <= int(value) <= 65535 and value != port)
+
+
 def resolve_tls_endpoint(token, server, endpoint, host=""):
     """Map a connected named mDNS transport to its numeric LAN endpoint."""
     if not isinstance(endpoint, str) or not endpoint:
@@ -973,7 +982,7 @@ def resolve_tls_endpoint(token, server, endpoint, host=""):
             return value
     try:
         value = shell(endpoint, "getprop", "service.adb.tls.port", server=server).strip()
-        if not re.fullmatch(r"[1-9][0-9]{0,4}", value) or int(value) > 65535:
+        if not valid_tls_port(value):
             return ""
         try:
             fields = shell(endpoint, "ip", "-4", "-o", "addr", "show", "wlan0", server=server).split()
@@ -1191,7 +1200,7 @@ def auto_services(server, token):
             address(host)
         except (ValueError, RuntimeError):
             continue
-        if not re.fullmatch(r"[1-9][0-9]{0,4}", service_port) or int(service_port) > 65535:
+        if service == TLS_SERVICE and not valid_tls_port(service_port):
             continue
         if service == LEGACY_SERVICE and service_port != port:
             continue
@@ -1511,19 +1520,23 @@ def auto_route(token, routes, attempt, tls_endpoint="", *, tls_only=False):
     checked = set()
     if isinstance(tls_endpoint, str):
         host, _, tls_port = tls_endpoint.partition(":")
-        if host and re.fullmatch(r"[1-9][0-9]{0,4}", tls_port) and int(tls_port) <= 65535:
+        # Older enrollments also stored their explicit legacy endpoint here.
+        # Never let that entry satisfy a system TLS discovery request.
+        legacy = tls_port == port and not tls_only
+        if host and (valid_tls_port(tls_port) or legacy):
             try:
                 address(host)
             except (ValueError, RuntimeError):
                 pass
             else:
-                remembered = [(TLS_SERVICE, server, tls_endpoint, "") for server in routes]
+                service = LEGACY_SERVICE if legacy else TLS_SERVICE
+                remembered = [(service, server, tls_endpoint, "") for server in routes]
                 for _, server, endpoint, _ in remembered:
                     if any(row[0] == endpoint for row in routes[server]):
                         checked.add((server, endpoint))
                         model = verify_auto_peer(token, server, endpoint)
                         if model:
-                            return server, endpoint, endpoint, model, TLS_SERVICE
+                            return server, endpoint, endpoint, model, service
     # Verify live transports before asking ADB to perform network discovery.
     for server, rows in routes.items():
         for row in rows:
@@ -1538,7 +1551,8 @@ def auto_route(token, routes, attempt, tls_endpoint="", *, tls_only=False):
         server for server, rows in routes.items()
         if any(":" in row[0] or mdns_name(row[0]).endswith("." + LEGACY_SERVICE) for row in rows)]
     candidates = sorted((candidate for server in discovery_servers for candidate in auto_services(server, token)
-                         if not tls_only or candidate[0] == TLS_SERVICE),
+                         if (not tls_only or candidate[0] == TLS_SERVICE)
+                         and (candidate[0] != TLS_SERVICE or valid_tls_port(candidate[2].partition(":")[2]))),
                         key=lambda candidate: candidate[0] != TLS_SERVICE)
     for service, server, endpoint, service_name in candidates:
         for row in routes[server]:
@@ -2063,6 +2077,28 @@ def usb_debugging_status(token, device, server, wireless_ready):
     return value
 
 
+def companion_tls_port(device, server, token):
+    """Request only a port from the bound USB assistant, never a remote address."""
+    try:
+        peer = paired_peer()
+        secret = wireless_heartbeat_secret(peer, token)
+        if not secret or peer.get("headsetToken") != token or pairing_revoked(token):
+            _observe("WIFI", "助手端口查询跳过：缺少有效配对")
+            return ""
+        pin = certificate_pin(DIRECT_FOLDER / "server.pem")
+        result = _paired_broadcast(server, device, pin, secret, "WIRELESS_TLS_PORT")
+        if not result.returncode:
+            for line in result.stdout.splitlines():
+                match = re.fullmatch(rb'Broadcast completed: result=1, data=("?)tls:([1-9][0-9]{3,4})\1', line)
+                if match and valid_tls_port(match[2].decode("ascii")):
+                    _observe("WIFI", "已通过有线助手获取本机加密端口")
+                    return match[2].decode("ascii")
+        _observe("WIFI", "助手未返回可用加密端口")
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+        _observe("WIFI", "助手端口查询" + _failure_type(exc))
+    return ""
+
+
 def usb_tls_endpoint(device, server, host, token=""):
     # The selected headset can supply its port even when Windows mDNS has no announcement.
     current_port = usb_tls_port(device, server, token, expected_host=host)
@@ -2082,8 +2118,10 @@ def tls_service_reachable(host, port):
 def usb_tls_port(device, server, token="", *, expected_host=""):
     current_port = wireless_setup_action("查询头显无线调试端口", shell, device,
                                          "getprop", "service.adb.tls.port", server=server)
-    if re.fullmatch(r"[1-9][0-9]{0,4}", current_port) and int(current_port) <= 65535:
+    if valid_tls_port(current_port):
+        _observe("WIFI", "系统已提供加密端口")
         return current_port
+    _observe("WIFI", "系统未提供有效加密端口")
     # Some Android 16 builds leave the property empty even while adbd listens and
     # advertises itself over mDNS. Accept only this headset's live, reachable port.
     if re.fullmatch(r"[0-9a-f]{64}", token or ""):
@@ -2093,8 +2131,8 @@ def usb_tls_port(device, server, token="", *, expected_host=""):
             host, _, candidate = endpoint.partition(":")
             if expected_host and host != expected_host:
                 continue
-            if (re.fullmatch(r"[1-9][0-9]{0,4}", candidate) and int(candidate) <= 65535
-                    and tls_service_reachable(host, candidate)):
+            if valid_tls_port(candidate) and tls_service_reachable(host, candidate):
+                _observe("WIFI", "电脑发现匹配的加密服务")
                 return candidate
     return ""
 
@@ -2226,10 +2264,16 @@ def discover_system_route(token, device, server, host, routes, remembered, *, wa
                 raise PairedTLSError("WIFI_SYSTEM_NOT_ENABLED", "头显系统无线调试未保持开启。",
                                      "请在头显助手中开启无线调试。")
         endpoint = usb_tls_endpoint(device, server, host, token)
+        if not endpoint and attempt == 0:
+            _observe("WIFI", "电脑未发现可用端口：向已配对头显查询")
+            reported = companion_tls_port(device, server, token)
+            if reported:
+                endpoint = address(host).partition(":")[0] + ":" + reported
         if not endpoint:
             endpoint = next((ep for other in routes if other != server
                              for kind, _, ep, _ in auto_services(other, token)
                              if kind == TLS_SERVICE and ep.partition(":")[0] == host
+                             and valid_tls_port(ep.partition(":")[2])
                              and tls_service_reachable(host, ep.partition(":")[2])), "")
         if endpoint:
             break
@@ -2254,6 +2298,10 @@ def discover_system_route(token, device, server, host, routes, remembered, *, wa
                              "请确认两端接入同一局域网，检查本机 ADB 的网络访问权限后重试。")
     route = auto_route(token, routes, True, remembered if not remembered.endswith(":5555") else "", tls_only=True)
     if not route:
+        version = installed_companion_version(device, server, token)
+        if version and tuple(map(int, version.split("."))) < (0, 101, 2):
+            raise PairedTLSError("WIFI_SERVICE_NOT_FOUND", "电脑未发现无线服务，当前头显助手不支持回传端口。",
+                                 "请保持 USB 连接，在更多操作中将头显助手更新至 0.101.2 或更高版本后重试。")
         raise PairedTLSError("WIFI_SERVICE_NOT_FOUND", "暂未发现可验证的无线调试服务。",
                              "请确认两端连接同一 Wi-Fi，并在头显查看无线调试状态。")
     return route
@@ -3052,6 +3100,10 @@ def _run(mode, ip=None, *, wifi_target=False, authenticated_peer=None, expected_
                         else:
                             if system_wireless and headset_wifi_enabled(device, usb_server):
                                 usb_endpoint = usb_tls_endpoint(device, usb_server, live_ip, known)
+                                if not usb_endpoint:
+                                    reported = companion_tls_port(device, usb_server, known)
+                                    if reported:
+                                        usb_endpoint = address(live_ip).partition(":")[0] + ":" + reported
                             automatic_route = auto_route(known, routes, attempt, usb_endpoint or tls_endpoint,
                                                          tls_only=system_wireless)
                         if automatic_route:
@@ -3198,7 +3250,8 @@ def _run(mode, ip=None, *, wifi_target=False, authenticated_peer=None, expected_
         headset_wireless_ready = bool(online and enrolled)
         if not headset_wireless_ready and device and headset_wifi:
             try:
-                headset_wireless_ready = bool(usb_tls_port(device, usb_server, known) or listening)
+                headset_wireless_ready = bool(usb_tls_port(device, usb_server, known) or listening
+                                              or (enrolled and companion_tls_port(device, usb_server, known)))
             except RuntimeError:
                 pass
         wifi_pending = not online and not revoked and auto_problem == UNVERIFIED_PAIRING

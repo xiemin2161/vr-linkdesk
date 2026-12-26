@@ -67,6 +67,7 @@ public class NsdServiceInfo {
  public final int port;
  public NsdServiceInfo(String name, int port) { this.name = name; this.port = port; }
  public int getPort() { return port; }
+ public java.net.InetAddress getHost() { return java.net.InetAddress.getLoopbackAddress(); }
 }""",
     "android/net/nsd/NsdManager.java": """package android.net.nsd;
 import java.util.ArrayList;
@@ -74,6 +75,8 @@ import java.util.List;
 public class NsdManager {
  public static final int PROTOCOL_DNS_SD = 1;
  public static int discoverCalls, stopCalls;
+ public final java.util.concurrent.CountDownLatch started = new java.util.concurrent.CountDownLatch(1);
+ public final java.util.concurrent.CountDownLatch proceed = new java.util.concurrent.CountDownLatch(1);
  public static List<NsdServiceInfo> services = new ArrayList<>();
  public interface DiscoveryListener {
   void onDiscoveryStarted(String serviceType);
@@ -89,6 +92,9 @@ public class NsdManager {
  }
  public void discoverServices(String serviceType, int protocol, DiscoveryListener listener) {
   discoverCalls++;
+  started.countDown();
+  try { proceed.await(1, java.util.concurrent.TimeUnit.SECONDS); }
+  catch (InterruptedException stop) { throw new AssertionError(stop); }
   listener.onDiscoveryStarted(serviceType);
   for (NsdServiceInfo service : services) listener.onServiceFound(service);
  }
@@ -604,6 +610,26 @@ public class WirelessResumeTest {
   android.net.nsd.NsdManager nsd = new android.net.nsd.NsdManager();
   nsd.services.add(new android.net.nsd.NsdServiceInfo("adb-headset", tlsListener.getLocalPort()));
   c.nsd = nsd;
+  c.resolver.value = 0;
+  if (Wireless.currentTlsPort(c) != 0 || nsd.discoverCalls != 0)
+   throw new AssertionError("disabled wireless debugging must not expose a port");
+  c.resolver.value = 1;
+  nsd.services.add(0, new android.net.nsd.NsdServiceInfo("remote", tlsListener.getLocalPort()) {
+   public java.net.InetAddress getHost() {
+    try { return java.net.InetAddress.getByName("192.0.2.1"); }
+    catch (java.io.IOException failure) { throw new AssertionError(failure); }
+   }
+  });
+  nsd.services.add(0, new android.net.nsd.NsdServiceInfo("legacy", 5555));
+  java.util.concurrent.FutureTask<Boolean> panelProbe = new java.util.concurrent.FutureTask<>(Wireless::localTlsListening);
+  new Thread(panelProbe).start();
+  if (!nsd.started.await(2, java.util.concurrent.TimeUnit.SECONDS)) throw new AssertionError("no panel discovery");
+  java.util.concurrent.FutureTask<Integer> query = new java.util.concurrent.FutureTask<>(() -> Wireless.currentTlsPort(c));
+  new Thread(query).start();
+  Thread.sleep(50);
+  nsd.proceed.countDown();
+  if (!panelProbe.get() || query.get() != tlsListener.getLocalPort())
+   throw new AssertionError("local TLS port unavailable");
   if (!Wireless.localTlsListening())
    throw new AssertionError("mDNS listener fallback did not recover the empty property");
   if (nsd.discoverCalls != 1 || nsd.stopCalls != 1)

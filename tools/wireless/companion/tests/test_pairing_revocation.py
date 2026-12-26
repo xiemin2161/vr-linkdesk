@@ -42,6 +42,19 @@ public abstract class BroadcastReceiver {
     public int getResultCode() { return result; }
     public void setResultData(String value) { data = value; }
     public String getResultData() { return data; }
+    private java.util.concurrent.CountDownLatch finished;
+    public class PendingResult {
+        public void setResultCode(int code) { result = code; }
+        public void setResultData(String value) { data = value; }
+        public void finish() { finished.countDown(); }
+    }
+    public PendingResult goAsync() {
+        finished = new java.util.concurrent.CountDownLatch(1);
+        return new PendingResult();
+    }
+    public boolean awaitReply() throws InterruptedException {
+        return finished.await(2, java.util.concurrent.TimeUnit.SECONDS);
+    }
 }''',
 'com/picoforge/linkdesk/companion/DirectJob.java': '''package com.picoforge.linkdesk.companion;
 import android.content.Context;
@@ -55,6 +68,8 @@ final class DirectJob {
 import android.content.Context;
 final class Wireless {
     static int refused;
+    static int probes;
+    static int currentTlsPort(Context context) { probes++; return 37435; }
     static boolean enabled(Context context) { return false; }
     static void setRefusedNetwork(Context context, long handle) { refused = (int) handle; }
     static boolean pauseFromDesktop(Context context, String pin, String token, String stamp, String proof) {
@@ -255,6 +270,14 @@ public class RevocationPersistenceTest {
         receiver.onReceive(c, command("CONFIRMATION", proof("Confirmation", PIN, TOKEN))
                 .putExtra("host", HOST));
         check(receiver.getResultCode() == 1, "USB confirmation recognizes initial approval");
+        String query = "com.picoforge.linkdesk.companion.WIRELESS_TLS_PORT";
+        Intent request = command("STATUS", proof("Confirmation", PIN, TOKEN)).setAction(query);
+        receiver.onReceive(c, request);
+        check(receiver.awaitReply() && receiver.getResultCode() == 1 && "tls:37435".equals(receiver.getResultData())
+                && Wireless.probes == 1, "active pair can query local TLS port");
+        receiver.onReceive(c, command("STATUS", proof("Confirmation", PIN, OTHER_TOKEN)).setAction(query));
+        check(receiver.awaitReply() && receiver.getResultCode() == 0 && receiver.getResultData() == null
+                && Wireless.probes == 1, "invalid proof cannot query local TLS port");
         receiver.onReceive(c, command("RELEASE", proof("Release", PIN, TOKEN)));
         check(receiver.getResultCode() == 1 && Pairing.revision(c).equals(receiver.getResultData())
                 && !revision.equals(receiver.getResultData()), "signed release rotates the revision");
@@ -262,6 +285,9 @@ public class RevocationPersistenceTest {
                 && Pairing.revocations(c).size() == 1, "release cancels the active job and queues delivery even offline");
         receiver.onReceive(c, command("RELEASE", proof("Release", PIN, TOKEN)));
         check(receiver.getResultCode() == 2 && DirectJob.retries == 1, "repeated release is idempotent");
+        receiver.onReceive(c, request);
+        check(receiver.awaitReply() && receiver.getResultCode() == 0 && receiver.getResultData() == null
+                && Wireless.probes == 1, "revoked pair cannot query local TLS port");
     }
 
     static void concurrencyAndExpiry() throws Exception {

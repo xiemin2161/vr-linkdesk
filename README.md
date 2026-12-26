@@ -6,7 +6,7 @@
 
 头显重启后，请手动打开头显助手。若已启用「连上 Wi-Fi 时自动开启无线调试」，等待助手恢复无线调试。若仍显示「未开启」，点击「开启无线调试」。保持电脑客户端运行并开启自动重连。
 
-[下载安装](#下载-01011) · [设备兼容性](#设备兼容性) · [首次连接](#首次连接) · [常见问题](#常见问题) · [更新日志](CHANGELOG.md)
+[下载安装](#下载-01012) · [设备兼容性](#设备兼容性) · [首次连接](#首次连接) · [常见问题](#常见问题) · [更新日志](CHANGELOG.md)
 
 ## 头显实时投屏
 
@@ -16,25 +16,27 @@
 
 本文图片均为 Mac 客户端 0.83.3 连接 PICO Space Pro 时的实拍截图。后续版本的界面可能已有调整。
 
-## 下载 0.101.1
+## 下载 0.101.2
+
+**使用新的无线调试端口回传功能，请将电脑端和头显助手都更新到 0.101.2。** 保持 USB 连接，在「我的设备 → 更多操作」检查头显助手版本。更新后打开助手，确认无线调试已开启，再点击第 4 步「连接」。已配对的设备无需重新配对。
 
 头显助手为通用 APK，最低要求 Android 11（API 30）和 ARM64。使用桌面端时通常无需手动下载。
 
 | 平台 | 安装包 |
 | --- | --- |
-| Mac（Apple Silicon，macOS 14 及以上） | [VR-LinkDesk-macOS-arm64-0.101.1.dmg](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.101.1/VR-LinkDesk-macOS-arm64-0.101.1.dmg) |
-| Windows 10 / 11（x64） | [VR-LinkDesk-Windows-x64-0.101.1-Setup.exe](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.101.1/VR-LinkDesk-Windows-x64-0.101.1-Setup.exe) |
-| 通用头显助手 | [VR-LinkDesk-PICO-arm64-0.101.1.apk](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.101.1/VR-LinkDesk-PICO-arm64-0.101.1.apk) |
+| Mac（Apple Silicon，macOS 14 及以上） | [VR-LinkDesk-macOS-arm64-0.101.2.dmg](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.101.2/VR-LinkDesk-macOS-arm64-0.101.2.dmg) |
+| Windows 10 / 11（x64） | [VR-LinkDesk-Windows-x64-0.101.2-Setup.exe](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.101.2/VR-LinkDesk-Windows-x64-0.101.2-Setup.exe) |
+| 通用头显助手 | [VR-LinkDesk-PICO-arm64-0.101.2.apk](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.101.2/VR-LinkDesk-PICO-arm64-0.101.2.apk) |
 
-查看 [0.101.1 发布页](https://github.com/xiemin2161/vr-linkdesk/releases/tag/v0.101.1)。电脑端通过 USB 连接后会检查内置头显助手，缺少时可按提示安装。
+查看 [0.101.2 发布页](https://github.com/xiemin2161/vr-linkdesk/releases/tag/v0.101.2)。电脑端通过 USB 连接后会检查内置头显助手，缺少时可按提示安装。
 
-可用 [SHA-256 校验文件](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.101.1/SHA256SUMS.txt) 核对下载的安装包。
+可用 [SHA-256 校验文件](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.101.2/SHA256SUMS.txt) 核对下载的安装包。
 
 | 安装包 | SHA-256 |
 | --- | --- |
-| Mac DMG | `822584afd0927d73e7a4e7bb2be33cca1c9a3551c62b55d8b866e4cbd6ca16c2` |
-| Windows EXE | `9c74632d70bdeff43f5b1d773d40b5290f0aa0c969153877e5fa55fbeee0a058` |
-| 头显助手 APK | `2c82cb73d75fea228066fc54b30e8da4f584aae197041c7d30e3fe48d962051f` |
+| Mac DMG | `a7ab7f5875d87a04e1d8545a67ad6f8e293aa77380d6d580b75d5e30bb9dafb9` |
+| Windows EXE | `5e249f1ce207b7fe1a74e49a9eee7e5371fcaea574dbc86f1ac0b6102a0e2cae` |
+| 头显助手 APK | `6535e81991d85245e21c736a5f042ac0103b1abd9b4a8b1df17461675236a7bb` |
 
 DMG 内的 Mac 应用使用 Apple Development 签名，公证状态尚未确认。Gatekeeper 可能阻止它在未信任该开发证书的 Mac 上启动。请保持系统安全设置，不要绕过系统拦截。Windows 安装包未做代码签名；部分电脑可能需要安装头显 USB 驱动或 [VC++ x64 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)。
 
@@ -135,15 +137,15 @@ DMG 内的 Mac 应用使用 Apple Development 签名，公证状态尚未确认�
 
 Mac、Windows 和头显助手会复用大小与 SHA-256 校验通过的完整安装包。下载中断后可再次点击更新续传，服务器不支持续传时会重新下载。电脑端会在安装前检查进行中的任务，失败原因可在「操作日志」查看。
 
-**旧版点击更新提示任务占用？** 请先结束进行中的操作再重试。若仍被拦截，退出客户端，从[下载区](#下载-01011)手动下载对应安装包。Mac 请先退出应用再替换，Windows 使用原安装目录。
+**旧版点击更新提示任务占用？** 请先结束进行中的操作再重试。若仍被拦截，退出客户端，从[下载区](#下载-01012)手动下载对应安装包。Mac 请先退出应用再替换，Windows 使用原安装目录。
 
 ![客户端设置](docs/screenshots/0.83.7/mac-settings.png)
 
 ## 常见问题
 
-**只接了一台头显，为什么提示无法唯一确认 USB 设备？** 其他安卓设备也可能出现在调试列表里。0.101.1 会逐台核验型号和序列号，再确认有线连接。键盘、鼠标和 U 盘无需拔下。若仍无法连接，请在「我的设备」刷新一次，再到「操作日志 → 连接与配对」展开本次记录，点击「复制诊断信息」。分享前请检查复制内容。[查看排障说明](docs/使用与排障.md)
+**只接了一台头显，为什么提示无法唯一确认 USB 设备？** 其他安卓设备也可能出现在调试列表里。客户端会逐台核验型号和序列号，再确认有线连接。键盘、鼠标和 U 盘无需拔下。若仍无法连接，请在「我的设备」刷新一次，再到「操作日志 → 连接与配对」展开本次记录，点击「复制诊断信息」。分享前请检查复制内容。[查看排障说明](docs/使用与排障.md)
 
-**PICO 4 Ultra 提示要求 API 35？** 请使用本页提供的 0.101.1 通用助手。旧版空间包要求 API 35，新版最低要求 API 30。若仍被拒绝，请在 [Issue #2](https://github.com/xiemin2161/vr-linkdesk/issues/2) 提供系统版本和脱敏后的报错。
+**PICO 4 Ultra 提示要求 API 35？** 请使用本页提供的 0.101.2 通用助手。旧版空间包要求 API 35，新版最低要求 API 30。若仍被拒绝，请在 [Issue #2](https://github.com/xiemin2161/vr-linkdesk/issues/2) 提供系统版本和脱敏后的报错。
 
 **电脑看不到头显？** 先确认数据线支持传输，再检查头显内是否授权 USB 调试。排查时只连接一台头显。
 

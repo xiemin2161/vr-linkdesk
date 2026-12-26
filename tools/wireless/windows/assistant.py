@@ -1772,6 +1772,37 @@ class DeskButton(GenButton):
                 gc.DrawRoundedRectangle(1, 1, width-2, height-2, dip(8))
 
 
+class DeskHelpButton(DeskButton):
+    """Match the Mac 15-point question glyph in a 22-point circular target."""
+    def __init__(self, parent, label):
+        dip = parent.FromDIP
+        icon = icon_bitmap(dip(15), GLYPHS["questionmark.circle"], stroke="#0674F9", weight=1.7)
+        super().__init__(parent, label=label, kind="plain", size=dip((22, 22)), icon=icon)
+        self.SetUseFocusIndicator(False)
+        self.icon_only = True
+
+    def OnLeftDown(self, event):
+        self.keyboard_focus = False
+        super().OnLeftDown(event)
+
+    def OnPaint(self, event):
+        dc = wx.AutoBufferedPaintDC(self)
+        dc.SetBackground(wx.Brush(self.GetParent().GetBackgroundColour()))
+        dc.Clear()
+        width, height = self.GetClientSize()
+        if min(width, height) < 3:
+            return
+        focused = self.hasFocus and self.keyboard_focus
+        if self.IsEnabled() and (self.hover or not self.up or focused):
+            gc = wx.GraphicsContext.Create(dc)
+            if gc:
+                gc.SetPen(wx.Pen("#1362C5", self.FromDIP(1)) if focused else wx.TRANSPARENT_PEN)
+                gc.SetBrush(wx.Brush("#DCEAFF" if not self.up else "#EDF4FF"))
+                side = min(width, height) - 2
+                gc.DrawEllipse((width-side)/2, (height-side)/2, side, side)
+        dc.DrawBitmap(self.icon, (width-self.icon.GetWidth())//2, (height-self.icon.GetHeight())//2, True)
+
+
 class DeskBitmapButton(DeskButton):
     """Paint the entire hit area on the current parent surface, including disabled states."""
     def __init__(self, parent, bitmap=None, *, size=wx.DefaultSize, style=0):
@@ -4274,8 +4305,7 @@ class Assistant(wx.Frame):
         original_row = wx.BoxSizer(wx.HORIZONTAL)
         original_row.SetMinSize(dip((-1, CONTROL_HEIGHT)))
         original_row.Add(original_label, 0, wx.ALIGN_CENTER_VERTICAL)
-        original_help = DeskButton(install, label="原包安装说明", kind="plain", size=dip((24, 24)), icon=help_icon)
-        original_help.icon_only = True
+        original_help = DeskHelpButton(install, "原包安装说明")
         original_help.SetToolTip("查看原包安装说明")
         original_help.Bind(wx.EVT_BUTTON, self.show_original_guide)
         original_row.Add(original_help, 0, wx.LEFT | wx.ALIGN_CENTER_VERTICAL, dip(6))
@@ -5701,10 +5731,7 @@ class Assistant(wx.Frame):
 
     def add_assistant_help(self, parent, row):
         dip = parent.FromDIP
-        icon = icon_bitmap(dip(15), GLYPHS["questionmark.circle"], stroke="#0674F9", weight=1.7)
-        button = DeskButton(parent, label="头显助手连接说明", kind="plain", size=dip((22, 22)), icon=icon)
-        button.icon_only = True
-        button.pill = True
+        button = DeskHelpButton(parent, "头显助手连接说明")
         button.SetToolTip("查看头显助手连接说明")
         button.Bind(wx.EVT_BUTTON, self.show_assistant_guide)
         row.Add(button, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, dip(4))
@@ -8226,9 +8253,7 @@ class Assistant(wx.Frame):
 
     def add_step_help(self, panel, row, key, title):
         dip = self.FromDIP
-        help_icon = icon_bitmap(dip(15), GLYPHS["questionmark.circle"], stroke="#0674F9", weight=1.7)
-        button = DeskButton(panel, label=title + "说明", kind="plain", size=dip((22, 22)), icon=help_icon)
-        button.icon_only = button.pill = True
+        button = DeskHelpButton(panel, title + "说明")
         button.Bind(wx.EVT_BUTTON, lambda event: self.toggle_step_help(key))
         self.step_help[key] = button
         row.Add(button, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, dip(10))

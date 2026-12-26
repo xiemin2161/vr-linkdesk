@@ -12,11 +12,15 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.net.InetSocketAddress;
+import java.net.NetworkInterface;
 import java.net.Socket;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -170,9 +174,10 @@ final class Wireless {
     private static volatile Runnable serviceObserver;
     private static volatile Context appContext;
     private static Context manualContext;
-    private static volatile int discoveredTlsPort;
-    private static volatile long discoveredTlsUntil;
-    private static final AtomicBoolean discoveringTls = new AtomicBoolean();
+    private static int discoveredTlsPort;
+    private static long discoveredTlsUntil;
+    private static final Object TLS_DISCOVERY_LOCK = new Object();
+    private static FutureTask<Integer> tlsProbe;
     private static final String TLS_SERVICE = "_adb-tls-connect._tcp.";
     static java.util.function.BooleanSupplier serviceProbe = Wireless::localTlsListening;
 
@@ -304,6 +309,17 @@ final class Wireless {
 
     // The system advertises this port only for its TLS listener. Probe just the local endpoint.
     static boolean localTlsListening() {
+        return localTlsPort() != 0;
+    }
+
+    static int currentTlsPort(Context context) {
+        if (!enabled(context)) return 0;
+        rememberContext(context);
+        int port = localTlsPort();
+        return validTlsPort(port) && enabled(context) ? port : 0;
+    }
+
+    private static int localTlsPort() {
         Process reader = null;
         try {
             reader = new ProcessBuilder("/system/bin/getprop", "service.adb.tls.port").start();
@@ -312,40 +328,44 @@ final class Wireless {
                 try (BufferedReader stdout = new BufferedReader(new InputStreamReader(reader.getInputStream()))) {
                     port = Integer.parseInt(stdout.readLine());
                 }
-                if (validTlsPort(port) && canConnect(port)) return true;
+                if (validTlsPort(port) && canConnect(port)) return port;
             }
         } catch (IOException | RuntimeException unavailable) {
             // Fall through to the system mDNS advertisement.
         } catch (InterruptedException stopped) {
             Thread.currentThread().interrupt();
-            return false;
+            return 0;
         } finally {
             if (reader != null) reader.destroy();
         }
-        long now = SystemClock.elapsedRealtime();
-        int cached = discoveredTlsPort;
-        if (cached > 0) {
-            if (now < discoveredTlsUntil && canConnect(cached)) return true;
-            discoveredTlsPort = 0;
+        // The desktop query may overlap the panel's background probe. Share
+        // its result without holding the lock used by UI state updates.
+        FutureTask<Integer> probe;
+        synchronized (TLS_DISCOVERY_LOCK) {
+            if (tlsProbe == null || tlsProbe.isDone()) {
+                tlsProbe = new FutureTask<>(Wireless::discoverLocalPort);
+                new Thread(tlsProbe, "linkdesk-local-tls").start();
+            }
+            probe = tlsProbe;
         }
-        if (!discoveringTls.compareAndSet(false, true)) return false;
         try {
-            now = SystemClock.elapsedRealtime();
-            cached = discoveredTlsPort;
-            if (cached > 0) {
-                if (now < discoveredTlsUntil && canConnect(cached)) return true;
-                discoveredTlsPort = 0;
-            }
-            int found = mdnsTlsPort();
-            if (found > 0 && canConnect(found)) {
-                discoveredTlsPort = found;
-                discoveredTlsUntil = SystemClock.elapsedRealtime() + SERVICE_CACHE_MS;
-                return true;
-            }
-            return false;
-        } finally {
-            discoveringTls.set(false);
+            return probe.get(2400, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException stopped) {
+            Thread.currentThread().interrupt();
+            return 0;
+        } catch (ExecutionException | TimeoutException unavailable) {
+            return 0;
         }
+    }
+
+    private static int discoverLocalPort() {
+        int cached = discoveredTlsPort;
+        if (cached > 0 && SystemClock.elapsedRealtime() < discoveredTlsUntil && canConnect(cached))
+            return cached;
+        // The resolver verifies the local interface and loopback listener.
+        discoveredTlsPort = mdnsTlsPort();
+        discoveredTlsUntil = SystemClock.elapsedRealtime() + SERVICE_CACHE_MS;
+        return discoveredTlsPort;
     }
 
     private static boolean validTlsPort(int port) {
@@ -400,7 +420,7 @@ final class Wireless {
             }
             @Override public void onServiceResolved(NsdServiceInfo service) {
                 int candidate = service.getPort();
-                if (validTlsPort(candidate) && canConnect(candidate)) {
+                if (validTlsPort(candidate) && isLocal(service) && canConnect(candidate)) {
                     port.compareAndSet(0, candidate);
                     finished.countDown();
                     return;
@@ -412,6 +432,14 @@ final class Wireless {
 
         MdnsTlsProbe(NsdManager manager) {
             this.manager = manager;
+        }
+
+        private static boolean isLocal(NsdServiceInfo service) {
+            try {
+                return service.getHost() != null && NetworkInterface.getByInetAddress(service.getHost()) != null;
+            } catch (IOException | RuntimeException unavailable) {
+                return false;
+            }
         }
 
         int awaitPort() {

@@ -14,6 +14,30 @@ public final class WirelessHeartbeat extends BroadcastReceiver {
 
     @Override public void onReceive(Context context, Intent intent) {
         String action = intent.getAction();
+        if ("com.picoforge.linkdesk.companion.WIRELESS_TLS_PORT".equals(action)) {
+            if (!isOrderedBroadcast()) return;
+            String pin = intent.getStringExtra("pin");
+            String nonce = intent.getStringExtra("nonce");
+            String proof = intent.getStringExtra("proof");
+            PendingResult reply = goAsync();
+            new Thread(() -> {
+                int port = 0;
+                try {
+                    if (Pairing.pairingStatus(context, pin, nonce, proof) == 1) {
+                        int candidate = Wireless.currentTlsPort(context);
+                        if (candidate > 0 && Pairing.pairingStatus(context, pin, nonce, proof) == 1)
+                            port = candidate;
+                    }
+                } catch (RuntimeException unavailable) {
+                    // Never return stale data when the headset cannot verify the request.
+                } finally {
+                    reply.setResultCode(port > 0 ? 1 : 0);
+                    reply.setResultData(port > 0 ? "tls:" + port : null);
+                    reply.finish();
+                }
+            }, "linkdesk-tls-port").start();
+            return;
+        }
         if ("com.picoforge.linkdesk.companion.WIRELESS_ARM".equals(action)) {
             Wireless.setRefusedNetwork(context, 0);
             WirelessKeepOnJob.start(context);
