@@ -2901,15 +2901,20 @@ def _run(mode, ip=None, *, wifi_target=False, authenticated_peer=None, expected_
         usb, usb_problem = probe_usb(routes, query_failed, requested=ip if mode == "select-usb" else None,
                                       view=identity_view)
     except RuntimeError as error:
-        code, message, action = usb_diagnostic(str(error))
-        waiting = mode == "status" and code == "MULTIPLE_USB_HEADSETS"
-        events.step("发现 USB", "succeeded" if waiting else "failed", code, message, action)
-        if mode != "status":
-            if task := events.current():
-                task.finish("failed", code, message, action)
-            raise
-        usb, usb_problem = None, str(error)
-        usb_selection_failed = True
+        # Only conclusively unsupported USB devices may be ignored for Wi-Fi.
+        # Keep ambiguous identities and explicit USB operations fail-closed.
+        if isinstance(error, UnsupportedDevice) and mode in ("status", "target") and preferred != "usb":
+            usb, usb_problem = None, str(error)
+        else:
+            code, message, action = usb_diagnostic(str(error))
+            waiting = mode == "status" and code == "MULTIPLE_USB_HEADSETS"
+            events.step("发现 USB", "succeeded" if waiting else "failed", code, message, action)
+            if mode != "status":
+                if task := events.current():
+                    task.finish("failed", code, message, action)
+                raise
+            usb, usb_problem = None, str(error)
+            usb_selection_failed = True
     routes = {server: [row for row in rows if row[1] == "device"] for server, rows in routes.items()}
     usb_server, device, usb_token, usb_model = usb if usb else (None, None, "", "")
     if mode == "select-usb":

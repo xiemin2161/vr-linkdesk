@@ -79,6 +79,49 @@ class RebootReconnect(TestCase):
         self.assertEqual(w.read_records()[self.token][0], "192.168.1.29")
         self.assertEqual(w.run("target", wifi_target=True)[3], self.fresh)
 
+    def test_unrelated_usb_does_not_hide_live_wifi_details(self):
+        self.connected = self.fresh
+        rows = self.rows(5037) + [["phone", "device", "usb:1"]]
+        original = w.identity
+
+        def identify(target, server):
+            if target == "phone":
+                raise w.UnsupportedDevice("未识别到 PICO 或 Quest 头显，请检查型号和授权。")
+            return original(target, server)
+
+        with patch.object(w, "server_devices", return_value=rows), patch.object(w, "identity", identify):
+            status = w.run("status")
+            self.assertTrue(status["online"])
+            self.assertFalse(status["usb"])
+            self.assertEqual(status["deviceIdentity"], self.peer["deviceIdentity"])
+            self.assertEqual(w.run("target")[3], self.fresh)
+            self.assertEqual(w.run("target", wifi_target=True)[3], self.fresh)
+            import desk
+            from io import BytesIO
+            from unittest.mock import MagicMock
+
+            def adb_process(command, **kwargs):
+                self.assertEqual(command[command.index("-s") + 1], self.fresh)
+                output = {("dumpsys", "battery"): b"status: 2\nlevel: 76",
+                          ("df", "-k", "/data"): b"/dev/mock 2000000 500000 1500000 25% /data"}
+                process = MagicMock(returncode=0)
+                process.__enter__.return_value = process
+                process.poll.return_value = 0
+                process.stdout = BytesIO(output[tuple(command[command.index("shell") + 1:])])
+                return process
+
+            with patch.object(w.subprocess, "Popen", adb_process):
+                self.assertEqual(desk.info(), dict(token=self.token, battery=76, charging=True,
+                                                   used=0.512, total=2.048))
+            with patch.object(w, "connection_mode", return_value="usb"), self.assertRaises(w.UnsupportedDevice):
+                w.run("target")
+            with self.assertRaises(w.UnsupportedDevice):
+                w.run("usb-target")
+
+            self.serial = "different"
+            with self.assertRaises(RuntimeError):
+                w.run("target")
+
     def test_version_over_wifi_is_from_matched_package(self):
         self.connected = self.fresh
         response = Mock(returncode=0, stdout=b"mock-headset\n    versionName=0.97.2\n")
