@@ -44,6 +44,34 @@ def companion_version(state, direct):
     return ""
 
 
+def companion_target(state, direct):
+    """The connected ADB target, with no conflicting or revoked pairing."""
+    if state.get("wifiPairingRevoked") or direct.get("awaitingConfirmation"):
+        return ""
+    token = _text(state.get("token"))
+    if state.get("usb"):
+        target = _text(state.get("autoToken")) or token
+        if token and target != token:
+            return ""
+    elif (state.get("online") and state.get("enrolled") and state.get("pairingVerified")
+          and not state.get("wifiVerificationPending")):
+        target = token
+    else:
+        return ""
+    peer = _text(direct.get("headsetToken"))
+    if peer and peer != target:
+        return ""
+    return target
+
+
+def companion_connected(state, direct):
+    target = companion_target(state, direct)
+    if not target:
+        return False
+    return bool(state.get("companionRunning") is True or
+                (direct.get("paired") and direct.get("online") and direct.get("headsetToken") == target))
+
+
 def identity_values(identity):
     identity = identity if isinstance(identity, dict) else {}
     return {key: " ".join(_text(identity.get(key)).split()) or "未知" for key, _ in IDENTITY_FIELDS}
@@ -162,8 +190,7 @@ def brief(step, needs_usb):
     return "\n".join(role + "：" + text for role, text in (("电脑端", desktop), ("头显端", headset)) if text)
 
 
-def describe(status=None, direct=None, *, needs_repair=False, operation="",
-             checking_companion=False, companion_failed=False):
+def describe(status=None, direct=None, *, needs_repair=False, operation=""):
     """把后端状态与头显直接会话组合为五步视图。
 
     operation 仅描述当前电脑端在途动作；它会让对应按钮保持原文案但禁用，
@@ -172,7 +199,7 @@ def describe(status=None, direct=None, *, needs_repair=False, operation="",
     state = status if isinstance(status, dict) else {}
     direct = direct if isinstance(direct, dict) else {}
     operation = _text(operation)
-    busy = bool(operation) or bool(checking_companion)
+    busy = bool(operation)
     revoked = bool(state.get("wifiPairingRevoked"))
     usb = bool(state.get("usb") and (state.get("token") or state.get("autoToken")))
     known = _text(state.get("autoToken") or state.get("token"))
@@ -513,10 +540,8 @@ def describe(status=None, direct=None, *, needs_repair=False, operation="",
     for step_item in steps:
         step_item["brief"] = brief(step_item, not paired or not prepared)
     assistant = (
-        "检查助手" if checking_companion else
-        "检查失败" if companion_failed else
-        "已连接" if paired and direct.get("online") else
-        "未连接" if has_pairing and not awaiting else pair_label
+        "已连接" if companion_connected(state, direct) else
+        "未连接" if state or direct else "检测中"
     )
     return {
         "version": FLOW_VERSION,

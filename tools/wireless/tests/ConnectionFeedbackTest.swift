@@ -1,6 +1,6 @@
 import Foundation
 
-// Compile against a temporary Assistant.swift copy with @main removed and queued exposed.
+// Compile against a temporary Assistant.swift copy with @main removed and test state exposed.
 @main struct ConnectionFeedbackTest {
     static func main() {
         var link = Link()
@@ -97,49 +97,68 @@ import Foundation
         precondition(model.connectionOperation.isEmpty)
         model.ready = true
         model.link.usb = true
+        model.link.token = "headset"
         model.link.autoToken = "headset"
         model.link.usbSession = "5037/transport_id:1"
         model.link.autoAvailable = false
-        precondition(model.companionCandidate == "headset")
-        model.checkedCompanionToken = "headset"
-        model.checkedUSBSession = model.link.usbSession
-        precondition(model.companionCandidate == nil)
+        let usb = CompanionConnection(token:"headset",transport:"usb:5037/transport_id:1")
+        precondition(model.companionCandidate == usb)
+        model.checkedCompanionConnection = usb
+        precondition(model.companionCandidate == nil, "same USB session must not recheck, even after an error")
         model.link.usbSession = "5037/transport_id:2"
-        precondition(model.companionCandidate == "headset")
-        model.directBusy = true
+        let newUSB = CompanionConnection(token:"headset",transport:"usb:5037/transport_id:2")
+        precondition(model.companionCandidate == newUSB)
+        model.directPairingToken = "headset"
         precondition(model.companionCandidate == nil)
-        model.directBusy = false
-        model.checkedUSBSession = model.link.usbSession
-        model.failedCompanionToken = "headset"
-        model.retryCompanionAfter = .distantFuture
-        precondition(model.companionCandidate == nil)
-        model.retryCompanionAfter = .distantPast
-        precondition(model.companionCandidate == "headset")
+        model.directPairingToken = nil
+        model.checkedCompanionConnection = newUSB
+        model.link.online = true
+        model.link.enrolled = true
+        model.link.endpoint = "192.0.2.1:34567"
+        model.link.pairingVerified = true
+        precondition(model.companionCandidate == nil, "USB wins when both transports are available")
         model.link.usb = false
-        precondition(model.companionCandidate == nil)
         model.link.autoToken = ""
         model.link.usbSession = ""
-        model.link.online = true
-        model.link.token = "paired-wifi"
-        model.link.enrolled = true
+        let wifi = CompanionConnection(token:"headset",transport:"wifi:192.0.2.1:34567")
+        precondition(model.companionCandidate == wifi, "switch to wireless triggers its own check")
+        model.checkedCompanionConnection = wifi
         precondition(model.companionCandidate == nil)
-        model.link.pairingVerified = true
-        precondition(model.companionCandidate == "paired-wifi")
+        model.link.endpoint = "192.0.2.1:34568"
+        precondition(model.companionCandidate == CompanionConnection(token:"headset",transport:"wifi:192.0.2.1:34568"))
+        model.link.endpoint = "192.0.2.1:34567"
+        precondition(model.companionCandidate == nil)
         model.link.wifiPairingRevoked = true
         precondition(model.companionCandidate == nil)
         model.link.wifiPairingRevoked = false
         model.link.wifiVerificationPending = true
         precondition(model.companionCandidate == nil)
+        model.observeCompanionConnection(model.link)
         model.link.wifiVerificationPending = false
-        model.checkedCompanionToken = "paired-wifi"
         precondition(model.companionCandidate == nil)
-        model.failedCompanionToken = "paired-wifi"
-        model.retryCompanionAfter = .distantFuture
-        precondition(model.companionCandidate == nil)
-        model.retryCompanionAfter = .distantPast
-        precondition(model.companionCandidate == "paired-wifi")
+        model.link.companionRunning = true
+        let session = DirectSession()
+        model.busy = "repair-companion"
+        precondition(session.connectionText(model) == "已连接", "checking must not alter assistant connection")
+        model.busy = ""
+        model.finishCompanionOperation("check-companion",token:"headset",message:"USB_UNSUPPORTED_DEVICE",problem:true)
+        precondition(model.failed && session.connectionText(model) == "已连接")
+        precondition(model.companionCandidate == nil, "failed version check does not schedule another automatic check")
+        model.finishCompanionOperation("check-companion",token:"headset",message:"available",problem:false)
+        precondition(model.companionUpdateAvailable)
         model.link.online = false
-        precondition(model.companionCandidate == nil)
+        model.observeCompanionConnection(model.link)
+        precondition(!model.companionUpdateAvailable && model.companionCandidate == nil)
+        model.link.online = true
+        precondition(model.companionCandidate == wifi, "reconnection starts a new wireless session")
+        model.checkedCompanionConnection = wifi
+        model.finishCompanionOperation("check-companion",token:"headset",message:"available",problem:false)
+        model.link.token = "other"
+        model.observeCompanionConnection(model.link)
+        precondition(!model.companionUpdateAvailable)
+        precondition(model.companionCandidate == CompanionConnection(token:"other",transport:"wifi:192.0.2.1:34567"))
+        model.link.token = "headset"
+        precondition(!model.companionUpdateAvailable, "the prior update offer must not return after device switching")
         model.queued = ("connect",nil,false,nil,nil,nil)
         precondition(model.connectionOperation == "connect", "queued interaction must show immediately")
         model.queued = nil
@@ -149,7 +168,7 @@ import Foundation
         precondition(model.connectionOperation.isEmpty, "spinner must clear after completion or failure")
         model.busy = "repair-companion"
         model.showDirectPairing()
-        precondition(model.notice == "正在检查头显助手，请稍候再配对。", "busy companion check must explain why pairing is unavailable")
+        precondition(model.notice == "正在处理头显助手，请稍候再配对。", "busy companion operation must explain why pairing is unavailable")
         precondition(model.directPairingToken == nil)
     }
 }

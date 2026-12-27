@@ -173,15 +173,6 @@ def check_overport_update():
     return current, select_overport_update(release, current)
 
 
-def companion_check_token(status):
-    if status.get("usb"):
-        return status.get("autoToken")
-    if (status.get("online") and status.get("enrolled") and status.get("pairingVerified")
-            and not status.get("wifiPairingRevoked")):
-        return status.get("token")
-    return None
-
-
 def connection_label(s):
     if not s or not s.get("token"):
         return "未连接"
@@ -3815,9 +3806,7 @@ class Assistant(wx.Frame):
         self.pending_quiet_status = False
         self.quiet_status_action = None
         self.setup_pair_token = None
-        self.checked_companion_token = None
-        self.checking_companion = False
-        self.companion_check_failed = False
+        self.checked_companion_session = None
         self.token = ""
         self.test_awake_state = None
         self.test_awake_future = None
@@ -6188,7 +6177,7 @@ class Assistant(wx.Frame):
 
     def poll_headset_logs(self, event=None):
         token = self.auto_status.get("autoToken")
-        if (self.closing or not self.auto_status.get("usb") or not token or self.checking_companion
+        if (self.closing or not self.auto_status.get("usb") or not token or self.assistant_action
                 or self.headset_log_future is not None and not self.headset_log_future.done()):
             return
         self.headset_log_future = self.headset_log_worker.submit(wireless.run, "headset-logs", token)
@@ -8154,13 +8143,12 @@ class Assistant(wx.Frame):
             self.fit_assistant_details()
 
     def refresh_assistant_button(self, view):
-        token = companion_check_token(self.auto_status)
-        paired = view["pair"]["hasPairing"] and not view["pair"]["repair"]
-        if not paired or token != self.assistant_update_token:
+        token = device_flow.companion_target(self.auto_status, self.direct_state)
+        if token != self.assistant_update_token:
             self.assistant_update_token = None
         available = bool(self.assistant_update_token)
         button = self.check_assistant
-        button.Enable(bool(token and paired and not view["busy"] and not self.pending
+        button.Enable(bool(token and not view["busy"] and not self.pending
                            and not self.assistant_action))
         if self.assistant_action:
             name = "正在更新头显助手" if self.assistant_action == "update-companion" else "正在检查头显助手"
@@ -8187,13 +8175,13 @@ class Assistant(wx.Frame):
 
     def recheck_assistant(self, event):
         view = self.compute_device_flow()
-        token = companion_check_token(self.auto_status)
+        token = device_flow.companion_target(self.auto_status, self.direct_state)
         if (self.pending or self.direct_busy or self.assistant_action or view["busy"] or self.file_drag
                 or self.file_picker_open or self.cleanup.busy or self.reconnect_prompt_open):
             self.toast("请等待当前操作完成。", info=True)
             return
-        if not token or not view["pair"]["hasPairing"] or view["pair"]["repair"]:
-            self.toast("请先连接已配对的头显。", True)
+        if not token:
+            self.toast("请先通过 USB 或 Wi-Fi 连接目标头显。", True)
             return
         mode = "update-companion" if token == self.assistant_update_token else "check-companion"
         self.start(mode, quiet=True, auto_token=token)
@@ -8206,15 +8194,15 @@ class Assistant(wx.Frame):
         self.assistant_timer.Stop()
         self.check_assistant.show_ring(False)
         action, self.assistant_action = self.assistant_action, ""
-        self.finish(future, True, token, "" if action == "repair-companion" else action)
+        self.finish(future, True, token, action)
 
     def assistant_result(self, mode, token, message, failed):
         updating = mode == "update-companion"
-        if failed:
-            return ("更新头显助手失败，" if updating else "检查头显助手失败，") + (message or "请重试。"), True
-        if token != companion_check_token(self.auto_status) or self.auto_status.get("wifiPairingRevoked"):
+        if token != device_flow.companion_target(self.auto_status, self.direct_state):
             self.assistant_update_token = None
             return "头显连接已变化，请重新检查助手更新。", True
+        if failed:
+            return ("更新头显助手失败，" if updating else "检查头显助手失败，") + (message or "请重试。"), True
         if updating:
             self.assistant_update_token = None
             return message or "头显助手更新完成。", False
@@ -8225,6 +8213,23 @@ class Assistant(wx.Frame):
             "newer": ("头显助手版本更高，请升级电脑客户端。", False),
             "missing": ("未找到头显助手，请连接 USB 并重新配对。", True),
         }.get(message, ("未能识别头显助手版本，请重新检查。", True))
+
+    def maybe_check_companion(self):
+        state = self.auto_status
+        token = device_flow.companion_target(state, {})
+        key = ((token, "usb", state.get("usbSession")) if state.get("usb") else
+               (token, "wifi", state.get("endpoint"))) if token else None
+        if not key:
+            if not state.get("wifiVerificationPending"):
+                self.checked_companion_session = None
+            return False
+        if (key == self.checked_companion_session or token != device_flow.companion_target(state, self.direct_state)
+                or self.pending or self.direct_busy or self.closing
+                or self.file_drag or self.file_picker_open or self.cleanup.busy or self.reconnect_prompt_open):
+            return False
+        self.checked_companion_session = key
+        self.start("repair-companion", quiet=True, auto_token=token)
+        return True
 
     def toggle_step_help(self, key):
         control = {"usb": self.usb_hint, "pair": self.direct_pair_hint,
@@ -8613,8 +8618,6 @@ class Assistant(wx.Frame):
             direct=getattr(self, "direct_state", {}),
             needs_repair=self.current_pairing_needs_repair(),
             operation=current,
-            checking_companion=bool(getattr(self, "checking_companion", False)),
-            companion_failed=bool(getattr(self, "companion_check_failed", False)),
         )
 
     def choose_usb_headset(self, event):
@@ -8644,6 +8647,8 @@ class Assistant(wx.Frame):
         target = view["target"] or self.direct_state.get("headsetToken")
         if target and target != self.connection_target:
             self.expanded_steps.clear()
+            if self.direct_state.get("headsetToken") != target:
+                self.verified_assistant_at = ""
             self.connection_target = target
         steps = {item["id"]: item for item in view["steps"]}
         for key, badge in self.step_badges.items():
@@ -8817,35 +8822,6 @@ class Assistant(wx.Frame):
 
     def update_direct_pair_label(self):
         self.render_device_flow()
-
-    def finish_companion_check(self, companion_token, failed):
-        self.checking_companion = False
-        current = companion_check_token(self.auto_status)
-        if companion_token:
-            self.companion_check_failed = bool(failed and (not self.auto_status or current == companion_token))
-            self.companion_retry_at = monotonic() + 30
-        if self.auto_status and current != self.checked_companion_token:
-            self.checked_companion_token = None
-            self.companion_check_failed = False
-
-    def maybe_check_companion(self):
-        status = self.auto_status
-        token = companion_check_token(status)
-        # A verified USB check also covers the same headset after cable removal.
-        same = token == self.checked_companion_token and (
-            not status.get("usb") or status.get("usbSession") == getattr(self, "checked_usb_session", None))
-        retry = same and getattr(self, "companion_check_failed", False) and monotonic() >= self.companion_retry_at
-        if (not token or (same and not retry)
-                or self.pending or self.direct_busy or self.closing or self.file_drag or self.file_picker_open or self.cleanup.busy
-                or self.reconnect_prompt_open):
-            return False
-        self.checked_companion_token = token
-        self.checked_usb_session = status.get("usbSession")
-        self.checking_companion = True
-        self.companion_check_failed = False
-        self.update_direct_pair_label()
-        self.start("repair-companion", quiet=True, auto_token=token)
-        return True
 
     def maybe_offer_first_setup(self):
         # The five-step device page owns the explicit auto-reconnect action.
@@ -9282,8 +9258,7 @@ class Assistant(wx.Frame):
         if assistant_job:
             self.pending.add_done_callback(lambda result: wx.CallAfter(self.complete_assistant_action, result, auto_token))
         else:
-            self.pending.add_done_callback(lambda result: wx.CallAfter(
-                self.finish, result, quiet, auto_token if mode == "repair-companion" else None))
+            self.pending.add_done_callback(lambda result: wx.CallAfter(self.finish, result, quiet))
 
     def finish_cancel_connect(self, status, expected, generation, task):
         same = (generation and generation == self.direct_state.get("pairingGeneration")
@@ -9356,6 +9331,35 @@ class Assistant(wx.Frame):
                 return
         elif s is not None:
             self.quiet_status_failures = 0
+        repaired = assistant_action == "repair-companion" and message == "已补装 VR LinkDesk 头显助手。"
+        if repaired:
+            self.prefs.WriteBool("repairedHeadset/" + companion_token, True)
+            self.prefs.Flush()
+            self.auto_prompted.discard(companion_token)
+        if assistant_action and s is None:
+            # Keep the last verified connection when a version operation cannot refresh status.
+            if assistant_action != "repair-companion":
+                message, failed = self.assistant_result(assistant_action, companion_token, message, True)
+            if not self.direct_busy:
+                self.device_flow_operation = ""
+            self.refresh.Enable()
+            self.set_apps_enabled(bool(self.token))
+            self.render_device_flow()
+            repair_succeeded = assistant_action == "repair-companion" and message in (
+                "已确认头显助手可用。", "已补装 VR LinkDesk 头显助手。",
+                "已同步内置头显助手，已保留原有数据。", "头显助手版本更高，请升级电脑客户端。",
+                "未安装头显助手，可通过 USB 配对安装。")
+            self.toast(message or "检查头显助手失败，请重试。", not repair_succeeded)
+            if self.apps_request:
+                self.pending = self.apps_request
+                self.set_apps_enabled(False)
+                self.begin_content_loading(self.apps_request, "apps")
+            if self.update_waiting:
+                self.update_waiting = False
+                self.check_update_button.Enable()
+                self.install_update(None)
+            self.advance()
+            return
         if s is not None:
             if quiet_status:
                 self.log_connection_change(self.auto_status, s)
@@ -9425,27 +9429,23 @@ class Assistant(wx.Frame):
         if not self.direct_busy:
             self.device_flow_operation = ""
         self.cancel_connect = False
-        if assistant_action:
+        manual_assistant = assistant_action in ("check-companion", "update-companion")
+        if manual_assistant:
             message, failed = self.assistant_result(assistant_action, companion_token, message, failed)
-            if not failed:
-                self.checked_companion_token = companion_token
-                self.checked_usb_session = self.auto_status.get("usbSession")
-        elif companion_token and not failed:
+        elif assistant_action == "repair-companion" and not failed:
             self.assistant_update_token = None
-        self.finish_companion_check(companion_token, failed and not assistant_action)
-        repaired = companion_token and message == "已补装 VR LinkDesk 头显助手。"
-        if repaired:
-            self.prefs.WriteBool("repairedHeadset/" + companion_token, True)
-            self.prefs.Flush()
-            self.auto_prompted.discard(companion_token)
         self.render_device_flow()
         self.update_device_header()
         self.panel.Layout()
-        if assistant_action:
+        if manual_assistant:
             self.toast(message, failed, info=not failed and (bool(self.assistant_update_token) or "版本更高" in message))
-        elif message and (not companion_token or failed or repaired or message in ("已同步内置头显助手，已保留原有数据。", "头显助手版本更高，请升级电脑客户端。")) and (not quiet or message != self.last_error):
+        elif assistant_action == "repair-companion" and message and (failed or repaired or message in (
+                "已同步内置头显助手，已保留原有数据。", "头显助手版本更高，请升级电脑客户端。")):
             self.toast(message, failed)
-        self.last_error = message if failed else ""
+        elif not assistant_action and message and (not quiet or message != self.last_error):
+            self.toast(message, failed)
+        if not assistant_action:
+            self.last_error = message if failed else ""
         if self.apps_request:
             self.pending = self.apps_request
             self.set_apps_enabled(False)

@@ -1116,17 +1116,27 @@ def companion_sleeping(device, server):
     such a stopped process is expected; callers still require a bound peer and
     an identity-verified transport before relaxing the receipt check.
     """
+    return companion_running(device, server) is False
+
+
+def companion_running(device, server, token=None):
+    """Read process liveness only. An inconclusive probe never proves a stop."""
+    prefix = "getprop ro.serialno; " if token else ""
     try:
         result = companion_command(
             server, device,
-            f"if ! command -v pidof >/dev/null 2>&1; then echo UNAVAILABLE; "
+            prefix + f"if ! command -v pidof >/dev/null 2>&1; then echo UNAVAILABLE; "
             f"elif pidof {COMPANION_PACKAGE} >/dev/null 2>&1; then echo RUNNING; "
             f"else rc=$?; if [ \"$rc\" -eq 1 ]; then echo STOPPED; else echo \"UNKNOWN:$rc\"; fi; fi",
-            timeout=4)
+            timeout=2 if token else 4)
     except (OSError, subprocess.SubprocessError):
-        return False
+        return None
     lines = [line.strip() for line in result.stdout.decode("utf-8", errors="replace").splitlines() if line.strip()]
-    return result.returncode == 0 and lines == ["STOPPED"]
+    if token and (len(lines) != 2 or hashlib.sha256(lines.pop(0).encode()).hexdigest() != token):
+        return None
+    if not result.returncode and len(lines) == 1:
+        return {"RUNNING": True, "STOPPED": False}.get(lines[0])
+    return None
 
 
 def require_wireless_pairing(token, server, transport, *, locked=False):
@@ -2856,6 +2866,37 @@ def run(mode, ip=None, *, wifi_target=False, authenticated_peer=None, expected_t
 def _run(mode, ip=None, *, wifi_target=False, authenticated_peer=None, expected_token=None):
     if mode in ("prefer-usb", "prefer-wifi"):
         return prefer_connection(mode.removeprefix("prefer-"))
+    if mode in ("repair-companion", "check-companion", "update-companion"):
+        # Resolve once through the same verified route as other device actions.
+        known, model, usb_server, device = run("target", wifi_target=wifi_target)
+        wireless = bool(device) and not possible_usb(device)
+        if not device or ip != known:
+            raise RuntimeError("无线头显已变化，请重新连接后再检查助手。" if wireless else
+                               "USB 头显已变化，请重新授权后再检查助手。")
+        with auto_lock(known):
+            if pairing_revoked(known):
+                raise RuntimeError(REVOKED_PAIRING)
+            if wireless:
+                verify_update_peer(device, usb_server, known)
+            setup = supports_wireless_setup(device, usb_server, model)
+            bound = (paired_peer() or {}).get("headsetToken")
+            registered = not wireless and mode == "repair-companion" and (bound == known or known in read_records())
+            if not wireless and bound and bound != known:
+                raise RuntimeError("请先配对目标头显。")
+            state = ensure_companion(device, usb_server, known, setup, automatic=True, registered=registered,
+                                     wireless=wireless, check_only=mode == "check-companion")
+        if mode == "check-companion":
+            return state
+        if mode == "update-companion":
+            if state == "missing":
+                raise RuntimeError("头显助手未安装，请用 USB 重新配对安装。")
+            if state == "ready":
+                return "头显助手版本与当前客户端版本一致。"
+        return {"installed": "已补装 VR LinkDesk 头显助手。",
+                "ready": "已确认头显助手可用。",
+                "missing": "未安装头显助手，可通过 USB 配对安装。",
+                "newer": "头显助手版本更高，请升级电脑客户端。",
+                "synced": "已同步内置头显助手，已保留原有数据。"}[state]
     preferred = "wifi" if wifi_target else connection_mode() if mode in ("status", "target") else "auto"
     wifi_only = preferred == "wifi"
     # Revisit retired owners after their last client disconnects, even without a new recovery.
@@ -2926,8 +2967,9 @@ def _run(mode, ip=None, *, wifi_target=False, authenticated_peer=None, expected_
         events.step("发现 USB", "succeeded", "USB_VERIFIED", "已核验目标 USB 头显。")
     elif not usb_selection_failed and usb_problem:
         code, message, action = usb_diagnostic(usb_problem)
-        if code == "USB_NOT_FOUND" and mode in ("connect", "status", "target", "repair-companion",
-                                               "check-companion", "update-companion"):
+        if code == "USB_UNSUPPORTED_DEVICE" and mode in ("status", "target") and preferred != "usb":
+            events.step("发现 USB", "recorded", code, "已跳过不支持的 USB 设备，继续核验无线连接。")
+        elif code == "USB_NOT_FOUND" and mode in ("connect", "status", "target"):
             events.step("发现 USB", "succeeded", "USB_ABSENT", "未检测到 USB，继续检查无线调试。")
         elif code == "USB_UNAUTHORIZED" and mode == "status":
             events.step("发现 USB", "succeeded", code, "正在等待头显授权。", action)
@@ -2972,39 +3014,6 @@ def _run(mode, ip=None, *, wifi_target=False, authenticated_peer=None, expected_
     if expected_token is not None and (not expected_token or expected_token != known
                                        or (paired_peer() or {}).get("headsetToken") != expected_token):
         raise RuntimeError("目标头显已变化，已停止操作。")
-    if mode in ("repair-companion", "check-companion", "update-companion"):
-        wireless = not device
-        if wireless:
-            if not ip or ip not in records or (paired_peer() or {}).get("headsetToken") != ip:
-                raise RuntimeError("请先配对目标头显。")
-            known, model, usb_server, device = run("target", wifi_target=True)
-        if not device or ip != known:
-            raise RuntimeError("无线头显已变化，请重新连接后再检查助手。" if wireless else
-                               "USB 头显已变化，请重新授权后再检查助手。")
-        with auto_lock(known):
-            if pairing_revoked(known):
-                raise RuntimeError(REVOKED_PAIRING)
-            if wireless:
-                verify_update_peer(device, usb_server, known)
-            setup = supports_wireless_setup(device, usb_server, model)
-            registered = (known in records or (paired_peer() or {}).get("headsetToken") == known)
-            if mode != "repair-companion" and (paired_peer() or {}).get("headsetToken") != known:
-                raise RuntimeError("请先配对目标头显。")
-            state = ensure_companion(device, usb_server, known, setup, automatic=True,
-                                     registered=mode == "repair-companion" and not wireless and registered,
-                                     wireless=wireless, check_only=mode == "check-companion")
-        if mode == "check-companion":
-            return state
-        if mode == "update-companion":
-            if state == "missing":
-                raise RuntimeError("头显助手未安装，请用 USB 重新配对安装。")
-            if state == "ready":
-                return "头显助手版本与当前客户端版本一致。"
-        return {"installed": "已补装 VR LinkDesk 头显助手。",
-                "ready": "已确认头显助手可用。",
-                "missing": "未安装头显助手，可通过 USB 配对安装。",
-                "newer": "头显助手版本更高，请升级电脑客户端。",
-                "synced": "已同步内置头显助手，已保留原有数据。"}[state]
     if mode == "prepare":
         if not device or ip != known:
             raise RuntimeError("USB 头显已变化，请重新连接后完成无线调试准备。")
@@ -3392,9 +3401,12 @@ def _run(mode, ip=None, *, wifi_target=False, authenticated_peer=None, expected_
                 if enrolled and not device and not online else usb_problem if not online else "")
 
         ready = (bool(device) and not wifi_only) or (preferred != "usb" and online and enrolled)
-        companion_version = None
-        if ready and not revoked and (paired_peer() or {}).get("headsetToken") == known:
-            companion_version = installed_companion_version(device or transport, usb_server if device else wifi_server, known)
+        running = companion_version = None
+        if ready and not revoked:
+            current_device, current_server = (device, usb_server) if device and not wifi_only else (transport, wifi_server)
+            running = companion_running(current_device, current_server, known)
+            if (paired_peer() or {}).get("headsetToken") == known:
+                companion_version = installed_companion_version(current_device, current_server, known)
         usb_debugging = None
         if device or (online and enrolled):
             usb_debugging = usb_debugging_status(
@@ -3411,9 +3423,9 @@ def _run(mode, ip=None, *, wifi_target=False, authenticated_peer=None, expected_
                       endpoint="" if revoked else endpoint, live=bool(live_ip) and not revoked, enrolled=enrolled,
                       wifiPairingRevoked=revoked,
                       usbDebuggingEnabled=usb_debugging,
-                      companionVersion=companion_version,
+                      companionRunning=running, companionVersion=companion_version, companionState=package_state,
                       model=name, image=image, updated=cache.stat().st_mtime if cache.exists() else 0,
-                      companionState=package_state, communityAvailable=control_available,
+                      communityAvailable=control_available,
                       headsetWifiEnabled=headset_wifi, headsetWirelessReady=headset_wireless_ready,
                       wirelessPrepared=bool(prepared or headset_wireless_ready),
                       autoEnabled=enabled, autoPending=auto_pending,
@@ -3429,7 +3441,7 @@ def _run(mode, ip=None, *, wifi_target=False, authenticated_peer=None, expected_
                 identity_view["deviceIdentity"] = current
             except (RuntimeError, OSError, subprocess.SubprocessError):
                 pass
-        _observe("SETUP", "有线调试已开启 " + _switch(usb_debugging) + " 助手版本已读取 " + _switch(companion_version)
+        _observe("SETUP", "有线调试已开启 " + _switch(usb_debugging) + " 助手进程运行 " + _switch(running)
                  + " 准备完成 " + _switch(result["wirelessPrepared"]))
         _observe("PAIR", "本机已登记 " + _switch(enrolled) + " 配对已撤销 " + _switch(revoked)
                  + " 核验通过 " + _switch(result["pairingVerified"]) + " 等待核验 " + _switch(wifi_pending))
@@ -3552,6 +3564,8 @@ def connection_log(usb, hint, online, pending=False, probe_error=None, *, usb_di
         code, message, action = "USB_CONNECTED", "USB 调试已连接。", ""
     elif code == "USB_NOT_FOUND":
         code, message, action = "USB_ABSENT", "未检测到 USB 头显。", ""
+    elif online and code == "USB_UNSUPPORTED_DEVICE":
+        message, action = "已跳过不支持的 USB 设备。", ""
     waiting = code in ("USB_UNAUTHORIZED", "MULTIPLE_USB_HEADSETS")
     state = "failed" if action and not waiting else "succeeded"
     return [

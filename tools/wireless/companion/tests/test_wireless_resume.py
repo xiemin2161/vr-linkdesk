@@ -703,16 +703,17 @@ public class WirelessResumeTest {
 
 
 class WirelessResumeTest(unittest.TestCase):
-    def test_awake_switch_stays_interactive_without_desktop(self):
+    def test_awake_switch_requires_confirmed_pico_policy(self):
         src = HERE.parent / "spatial/src/main/java/com/picoforge/linkdesk/companion"
         panel = (src / "LinkDeskPanel.kt").read_text()
         activity = (src / "SpatialActivity.kt").read_text()
         self.assertIn("!app.awakeBusy, awake, onClick = app::toggleAwake", panel)
         self.assertNotIn("awake != null &&", panel)
-        self.assertIn("if (localAwakeMode || contact == null)", activity)
-        self.assertIn("check(lock.isHeld)", activity)
-        self.assertIn("check(!held.isHeld)", activity)
-        self.assertIn("android.permission.WAKE_LOCK", (HERE.parent / "AndroidManifest.xml").read_text())
+        self.assertNotIn("SCREEN_BRIGHT_WAKE_LOCK", activity)
+        self.assertIn("val awakeEnabled get() = remoteAwake == true", activity)
+        self.assertIn("requestedAwake = desired.takeIf { readingAwake }", activity)
+        self.assertIn("else -> changeAwake(current.contact, desired)", activity)
+        self.assertIn('if (!app.awakeKnown) Label("待确认"', panel)
 
     def test_poll_reports_independent_preference_and_actual_state(self):
         poll = (HERE.parent / "src/com/picoforge/linkdesk/companion/TransferSession.java").read_text()

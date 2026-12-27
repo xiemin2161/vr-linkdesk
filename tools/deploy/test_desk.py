@@ -474,6 +474,12 @@ class TestAwakeTests(unittest.TestCase):
         self.assertFalse(any(item[0] in ("function", "wake", "save") for item in self.operations))
         self.restore.assert_not_called()
 
+    def test_empty_timeout_is_not_confirmed_off(self):
+        self.current = ""
+        with self.assertRaisesRegex(RuntimeError, "未读到原息屏时间"):
+            self.call("status")
+        self.assertEqual(self.operations, [("probe", "")])
+
     def test_status_does_not_modify_the_headset(self):
         self.assertFalse(self.call("status")["enabled"])
         self.assertEqual(self.operations, [("probe", "30")])

@@ -122,6 +122,18 @@ class RebootReconnect(TestCase):
             with self.assertRaises(RuntimeError):
                 w.run("target")
 
+    def test_wifi_status_reads_process_without_checking_updates(self):
+        self.connected = self.fresh
+        response = Mock(returncode=0)
+        with patch.object(w, "companion_command", return_value=response) as probe, \
+                patch.object(w, "inspect_companion") as inspect:
+            for output, running in ((b"mock-headset\nRUNNING", True), (b"mock-headset\nSTOPPED", False),
+                                    (b"other\nRUNNING", None), (b"mock-headset\nUNAVAILABLE", None)):
+                response.stdout = output
+                self.assertIs(w.run("status")["companionRunning"], running)
+                self.assertTrue(any("pidof" in c.args[2] for c in probe.call_args_list))
+            inspect.assert_not_called()
+
     def test_version_over_wifi_is_from_matched_package(self):
         self.connected = self.fresh
         response = Mock(returncode=0, stdout=b"mock-headset\n    versionName=0.97.2\n")
@@ -134,7 +146,7 @@ class RebootReconnect(TestCase):
             probe.side_effect = w.subprocess.TimeoutExpired("adb", 2)
             state = w.run("status")
             self.assertTrue(state["online"])
-            self.assertIsNone(state["companionVersion"])
+            self.assertIsNone(state["companionRunning"])
 
     def test_paired_wifi_updates_only_older_helper(self):
         self.connected = self.fresh
@@ -151,6 +163,52 @@ class RebootReconnect(TestCase):
         with self.assertRaises(RuntimeError):
             w.run("repair-companion", self.token)
         self.assertEqual([c.args for c in install.call_args_list if "install" in c.args],
+                         [(5037, "-s", self.fresh, "install", "-r", str(apk))])
+
+    def test_manual_wifi_with_unrelated_usb_on_other_server(self):
+        self.exercise_wifi_update("update-companion")
+
+    def test_automatic_wifi_with_unrelated_usb_on_other_server(self):
+        self.exercise_wifi_update("repair-companion")
+
+    def exercise_wifi_update(self, mode):
+        self.connected = self.fresh
+        original = w.identity
+        def identify(target, server):
+            if target == "phone":
+                raise w.UnsupportedDevice("未识别到 PICO 或 Quest 头显，请检查型号和授权。")
+            return original(target, server)
+
+        def via(server, *args):
+            if server == 5038 and args == ("-d", "get-serialno"):
+                return "phone"
+            if "install" in args:
+                return "Success"
+            return self.adb(server, *args)
+
+        calls = Mock(side_effect=via)
+        apk = Path(__file__)
+        self.enterContext(patch.multiple(
+            w, local_servers=Mock(return_value=[5038, 5037]),
+            server_devices=lambda server, **kw: [["phone", "device"]] if server == 5038 else self.rows(server),
+            identity=identify, supports_wireless_setup=Mock(return_value=True),
+            companion_apk=Mock(return_value=apk), companion_metadata=Mock(return_value=("pin", 42)),
+            inspect_companion=Mock(side_effect=["update", "update", "ready"]), via=calls))
+        status = w.run("status")
+        self.assertTrue(status["online"])
+        self.assertEqual(status["connectionLog"][-1]["code"], "CONNECTION_CHECKED")
+        self.assertEqual(status["connectionLog"][0]["code"], "USB_UNSUPPORTED_DEVICE")
+        with patch.object(w.events, "step") as step:
+            self.assertEqual(w.run("check-companion", self.token), "available")
+            self.assertFalse(any("install" in c.args for c in calls.call_args_list))
+            self.assertIn("已同步", w.run(mode, self.token))
+            self.assertFalse(any(c.args[1] == "failed" for c in step.call_args_list))
+            self.assertTrue(any(c.args[2] == "USB_UNSUPPORTED_DEVICE" for c in step.call_args_list))
+        with self.assertRaises(RuntimeError):
+            w.run("update-companion", "0"*64)
+        with patch.object(w, "connection_mode", return_value="usb"), self.assertRaises(RuntimeError):
+            w.run("update-companion", self.token)
+        self.assertEqual([c.args for c in calls.call_args_list if "install" in c.args],
                          [(5037, "-s", self.fresh, "install", "-r", str(apk))])
 
     def test_manual_check_never_installs_and_update_rechecks(self):

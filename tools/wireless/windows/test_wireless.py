@@ -176,11 +176,12 @@ class WirelessTests(unittest.TestCase):
             routes[self.usb_port] = [[serial, "device"] + (["usb:1"] if self.usb_marker else [])
                                      for serial in self.alternate_devices]
         def package_probe(server, device, command, timeout):
+            serial = self.remote_serial if ":" in device else self.serial
             if "command -v pidof" in command:
-                return subprocess.CompletedProcess([], 0, b"RUNNING\n")
+                output = f"{serial}\nRUNNING\n" if "getprop ro.serialno" in command else "RUNNING\n"
+                return subprocess.CompletedProcess([], 0, output.encode())
             self.assertIn("getprop ro.serialno", command)
             self.assertIn("dumpsys package", command)
-            serial = self.remote_serial if ":" in device else self.serial
             return subprocess.CompletedProcess([], 0, f"{serial}\nversionName=0.98.1\n".encode())
 
         with patch.object(wireless, "companion_command", side_effect=package_probe), \
@@ -200,6 +201,7 @@ class WirelessTests(unittest.TestCase):
             self.enrolled()
             result = self.run_mode("status", windows=True)
             self.assertEqual(result["companionVersion"], "0.98.1")
+            self.assertIs(result["companionRunning"], True)
 
     def enrolled(self):
         self.records[TOKEN] = [IP, "PICO 4"]

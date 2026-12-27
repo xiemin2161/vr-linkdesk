@@ -154,16 +154,16 @@ class StartupTests(unittest.TestCase):
         tree = ast.parse(source.read_text(encoding="utf-8"))
         assistant = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Assistant")
         functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
-                     and node.name in {"connection_label", "companion_check_token", "request", "wifi_action", "wifi_connection_status",
+                     and node.name in {"connection_label", "request", "wifi_action", "wifi_connection_status",
                                        "wifi_connection_hint", "usb_connection_hint",
                                        "headset_wireless_guidance", "headset_wireless_hint",
                                        "auto_reconnect_hint"}]
         tree.body = functions + [node for node in assistant.body if isinstance(node, ast.FunctionDef)
                      and node.name in {"configure_reconnect", "finish_setup_pair", "maybe_offer_first_setup",
                                        "pair_direct", "companion_setup_copy", "update_direct_pair_label",
-                                       "current_pairing_needs_repair", "maybe_check_companion", "finish_companion_check",
+                                       "current_pairing_needs_repair", "maybe_check_companion",
                                        "assistant_result", "spin_assistant", "refresh_assistant_button",
-                                       "recheck_assistant", "complete_assistant_action",
+                                       "recheck_assistant", "complete_assistant_action", "finish",
                                        "update_test_awake_switch", "toggle_test_awake", "request_test_awake",
                                        "finish_test_awake", "available_other_target",
                                        "open_linkdesk_folder", "switch_storage", "upload_files", "move_file", "download_file",
@@ -447,7 +447,7 @@ class StartupTests(unittest.TestCase):
                                  cleanup=SimpleNamespace(busy=False), file_drag=False, file_picker_open=False,
                                  direct_timer=Mock(), assistant_timer=Mock(), poll=Mock(), direct_request=Mock(), toast=Mock(), start=Mock(),
                                  reconnect_requested=None, pending_quiet_status=False, setup_pair_token=None,
-                                 checked_companion_token="headset", prefs=Mock(),
+                                 checked_companion_session=None, prefs=Mock(),
                                  update_direct_pair_label=Mock())
         window.prefs.ReadBool.return_value = False
         window.companion_setup_copy = lambda action: methods["companion_setup_copy"](window, action)
@@ -686,8 +686,7 @@ class StartupTests(unittest.TestCase):
         window.direct_request.assert_not_called()
         self.assertIsNone(window.setup_pair_token)
 
-    def flow_window(self, methods, *, auto_status=None, direct_state=None,
-                    checking=False, failed=False, repair=False):
+    def flow_window(self, methods, *, auto_status=None, direct_state=None, repair=False):
         window = Mock()
         window.auto_status = auto_status or {}
         window.step_badges = {key: Mock() for key in ("usb", "pair", "wireless", "connect", "auto")}
@@ -698,8 +697,6 @@ class StartupTests(unittest.TestCase):
         window.identity_values = {key: Mock() for key, _ in device_flow.IDENTITY_FIELDS}
         window.direct_state = direct_state or {}
         window.device_flow_operation = ""
-        window.checking_companion = checking
-        window.companion_check_failed = failed
         window.connection_loading = set()
         window.direct_busy = False
         window.pending = None
@@ -897,26 +894,28 @@ class StartupTests(unittest.TestCase):
         methods = self.setup_methods(None)
         base = {"usb": True, "token": "A", "autoToken": "A", "autoAvailable": True}
         cases = [
-            ({}, {}, False, False, "检测中", "检测中"),
-            (base, {"paired": False, "online": False}, False, False, "未配对", "未配对"),
+            ({}, {}, "", "检测中", "检测中"),
+            (base, {"paired": False, "online": False}, "", "未配对", "未连接"),
+            (dict(base, companionRunning=True), {"paired": False, "online": False}, "", "未配对", "已连接"),
             (base, {"paired": False, "online": True, "awaitingConfirmation": True},
-             False, False, "等待确认", "等待确认"),
+             "", "等待确认", "未连接"),
             (dict(base, pairingVerified=True), {"paired": True, "online": True, "headsetToken": "A"},
-             False, False, "已配对，待准备", "已连接"),
+             "", "已配对，待准备", "已连接"),
             (dict(base, pairingVerified=True), {"paired": True, "online": True, "headsetToken": "B"},
-             False, False, "未配对", "未配对"),
+             "", "未配对", "未连接"),
             (dict(base, pairingVerified=True), {"paired": True, "online": True, "headsetToken": "A"},
-             True, False, "已配对，待准备", "检查助手"),
+             "check-companion", "已配对，待准备", "已连接"),
             (dict(base, pairingVerified=True), {"paired": True, "online": True, "headsetToken": "A"},
-             False, True, "已配对，待准备", "检查失败"),
+             "update-companion", "已配对，待准备", "已连接"),
         ]
-        for status, direct, checking, failed, pair, helper in cases:
+        for status, direct, operation, pair, helper in cases:
             with self.subTest(pair=pair, helper=helper):
-                window = self.flow_window(methods, auto_status=status, direct_state=direct,
-                                          checking=checking, failed=failed)
+                window = self.flow_window(methods, auto_status=status, direct_state=direct)
+                window.device_flow_operation = operation
                 window.render_device_flow()
                 window.pair_badge.SetLabel.assert_called_with({"已配对，待准备": "待准备", "配对已失效": "已失效"}.get(pair, pair))
                 window.direct_badge.SetLabel.assert_called_with(helper)
+                window.assistant_status.SetLabel.assert_called_with(helper)
 
     def test_offline_headset_replaces_management_content_until_reconnection(self):
         methods = self.setup_methods(None)
@@ -1258,8 +1257,6 @@ class StartupTests(unittest.TestCase):
                           auto_status={}, direct_state={"paired": True, "headsetToken": "headset", "host": "192.168.1.8"},
                           direct_session=SimpleNamespace(pending=None, peer=peer, request=Mock()))
             window.device_flow_operation = ""
-            window.checking_companion = False
-            window.companion_check_failed = False
             window.connection_loading = set()
             window.connection_loading_timer = Mock()
             window.connection_loading_frame = 0
@@ -1356,7 +1353,28 @@ class StartupTests(unittest.TestCase):
         window.finish.assert_called_once_with("future", True, "token", "update-companion")
         self.assertEqual(window.assistant_action, "")
 
-    def test_companion_check_retries_failed_sessions_and_tracks_replug(self):
+    def test_failed_version_check_keeps_last_verified_connection_and_session(self):
+        methods = self.setup_methods(None)
+        state = dict(online=True, enrolled=True, pairingVerified=True, token="headset",
+                     companionRunning=True)
+        session = ("headset", "wifi", "192.0.2.10:5555")
+        window = Mock(auto_status=state, direct_state=dict(paired=True, headsetToken="headset"),
+                      token="headset", pending_quiet_status=False, closing=False,
+                      direct_busy=False, connection_operation_button=None,
+                      apps_request=None, update_waiting=False, checked_companion_session=session)
+        window.assistant_result.side_effect = lambda *args: methods["assistant_result"](window, *args)
+        future = Future()
+        future.set_result((None, "设备暂时未响应。", True, {}, None))
+        for operation in ("check-companion", "repair-companion"):
+            with self.subTest(operation=operation):
+                methods["finish"](window, future, True, "headset", operation)
+                self.assertIs(window.auto_status, state)
+                self.assertEqual(window.checked_companion_session, session)
+                self.assertEqual(window.token, "headset")
+                self.assertEqual(window.device_flow_operation, "")
+                self.assertTrue(window.toast.call_args.args[1])
+
+    def test_companion_check_does_not_retry_same_session_and_tracks_replug(self):
         methods = self.setup_methods(None)
         methods["monotonic"] = lambda: 100
         window = self.setup_window(methods)
@@ -1364,43 +1382,40 @@ class StartupTests(unittest.TestCase):
         check = methods["maybe_check_companion"]
         self.assertTrue(check(window))
         self.assertFalse(check(window))
-        window.companion_check_failed = True
-        window.companion_retry_at = 130
-        self.assertFalse(check(window))
-        methods["monotonic"] = lambda: 130
-        self.assertTrue(check(window))
+        # Later polls must never retry the same connection after failure.
+        for timestamp in (130, 180, 500):
+            methods["monotonic"] = lambda: timestamp
+            self.assertFalse(check(window))
         window.auto_status.update(usbSession="5037/transport_id:2")
         self.assertTrue(check(window))
-        self.assertEqual(window.start.call_count, 3)
+        self.assertEqual(window.start.call_count, 2)
 
     def test_wifi_companion_check_once_per_verified_connection(self):
         methods = self.setup_methods(None)
         methods["monotonic"] = lambda: 100
         window = self.setup_window(methods)
-        window.checked_companion_token = None
         window.auto_status = dict(usb=False, token="paired", online=True, enrolled=True,
                                   pairingVerified=True, autoEnabled=False)
-        check, finish = methods["maybe_check_companion"], methods["finish_companion_check"]
+        check = methods["maybe_check_companion"]
         self.assertTrue(check(window))
         window.start.assert_called_once_with("repair-companion", quiet=True, auto_token="paired")
-        finish(window, "paired", False)
         for _ in range(10):
-            finish(window, None, False)
             self.assertFalse(check(window))
+        window.auto_status.update(online=False, token="", wifiVerificationPending=True)
+        self.assertFalse(check(window))
+        window.auto_status.update(online=True, token="paired", wifiVerificationPending=False)
+        self.assertFalse(check(window))
         window.auto_status["online"] = False
-        finish(window, None, False)
         self.assertFalse(check(window))
         window.auto_status["online"] = True
         self.assertTrue(check(window))
-        finish(window, "paired", True)
         self.assertFalse(check(window))
         methods["monotonic"] = lambda: 130
-        self.assertTrue(check(window))
-        finish(window, "paired", False)
+        self.assertFalse(check(window))
         window.auto_status.update(usb=True, autoToken="paired", usbSession="3333/transport_id:2")
         self.assertTrue(check(window))
         window.auto_status.update(usb=False, autoToken="", usbSession="")
-        finish(window, "paired", False)
+        self.assertTrue(check(window))
         self.assertFalse(check(window))
 
     def test_wifi_companion_check_forwards_verified_token_to_backend(self):
@@ -1428,7 +1443,6 @@ class StartupTests(unittest.TestCase):
     def test_wifi_companion_check_requires_verified_pairing(self):
         methods = self.setup_methods(None)
         window = self.setup_window(methods)
-        window.checked_companion_token = None
         for change in (dict(token=""), dict(online=False), dict(enrolled=False),
                        dict(pairingVerified=False), dict(wifiPairingRevoked=True)):
             window.auto_status = dict(usb=False, token="paired", online=True, enrolled=True, pairingVerified=True)
@@ -1436,17 +1450,29 @@ class StartupTests(unittest.TestCase):
             self.assertFalse(methods["maybe_check_companion"](window))
         window.start.assert_not_called()
 
+    def test_companion_update_rejects_conflicting_bound_headset(self):
+        methods = self.setup_methods(None)
+        window = self.setup_window(methods)
+        window.direct_state = dict(paired=True, headsetToken="other", online=True)
+        window.assistant_update_token = "headset"
+        window.assistant_action = ""
+        self.assertFalse(methods["maybe_check_companion"](window))
+        methods["recheck_assistant"](window, None)
+        window.start.assert_not_called()
+        window.check_assistant = Mock()
+        window.check_frames = ["check"]
+        methods["refresh_assistant_button"](window, window.compute_device_flow())
+        self.assertIsNone(window.assistant_update_token)
+        window.check_assistant.Enable.assert_called_once_with(False)
+
     def test_each_authorized_usb_connection_checks_companion_without_wifi(self):
         methods = self.setup_methods(None)
         window = self.setup_window(methods)
-        window.checked_companion_token = None
         window.auto_status.update(autoAvailable=False, autoOffer=False, autoEnabled=True, companionState="ready")
         check = methods["maybe_check_companion"]
         self.assertTrue(check(window))
         self.assertFalse(check(window))
-        self.assertTrue(window.checking_companion)
-        self.assertFalse(window.companion_check_failed)
-        window.update_direct_pair_label.assert_called_once()
+        self.assertEqual(window.checked_companion_session, ("headset", "usb", None))
         window.start.assert_called_once_with("repair-companion", quiet=True, auto_token="headset")
         window.auto_status["autoToken"] = "different-headset"
         self.assertTrue(check(window))
@@ -1455,7 +1481,6 @@ class StartupTests(unittest.TestCase):
     def test_companion_check_waits_for_direct_usb_operation(self):
         methods = self.setup_methods(None)
         window = self.setup_window(methods)
-        window.checked_companion_token = None
         window.direct_busy = True
         self.assertFalse(methods["maybe_check_companion"](window))
         window.start.assert_not_called()

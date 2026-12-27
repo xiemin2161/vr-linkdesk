@@ -85,6 +85,25 @@ class WindowsDeviceFlowTests(unittest.TestCase):
                                     dict(paired=True, online=True, headsetToken="other"))
         self.assertFalse(view["wifi"]["connected"])
 
+    def test_assistant_connection_uses_running_app_and_current_verified_route(self):
+        peer = dict(paired=True, online=False, headsetToken=TOKEN)
+        for connected in (status(companionRunning=True),
+                          status(usb=False, autoToken="", online=True, enrolled=True,
+                                 pairingVerified=True, companionRunning=True)):
+            for operation in ("", "repair-companion", "check-companion", "update-companion"):
+                self.assertEqual(device_flow.describe(connected, peer, operation=operation)["pair"]["assistant"],
+                                 "已连接")
+            self.assertEqual(device_flow.describe(dict(connected, companionRunning=False), peer)["pair"]["assistant"],
+                             "未连接")
+            self.assertEqual(device_flow.describe(connected, dict(peer, headsetToken="other"))["pair"]["assistant"],
+                             "未连接")
+            self.assertEqual(device_flow.describe(dict(connected, wifiPairingRevoked=True), peer)["pair"]["assistant"],
+                             "未连接")
+            self.assertEqual(device_flow.describe(dict(connected, companionRunning=None),
+                                                  dict(peer, online=True))["pair"]["assistant"], "已连接")
+        self.assertEqual(device_flow.describe(status(usb=False, online=False, companionRunning=True),
+                                              dict(peer, online=True))["pair"]["assistant"], "未连接")
+
     def test_specific_failures_outrank_generic_summary_and_unrelated_steps(self):
         rows = [dict(task="设备连接状态", state="failed", code="USB_QUERY_FAILED", stage="发现", message="无法读取"),
                 dict(state="succeeded", code="WIFI_DISCONNECTED"),

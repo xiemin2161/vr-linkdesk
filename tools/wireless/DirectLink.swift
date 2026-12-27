@@ -155,11 +155,13 @@ final class DirectSession: ObservableObject {
     }
 
     func isOtherHeadset(_ model: Model) -> Bool {
-        guard let current = model.link.target, let paired = status?.headsetToken, !paired.isEmpty else { return false }
+        guard let current = model.link.target ?? (model.link.usb ? model.link.autoToken : nil),
+              let paired = status?.headsetToken, !paired.isEmpty else { return false }
         return current != paired
     }
 
-    static func labels(_ state:Status?, other:Bool, repair:Bool, checkingHelper:Bool, failed:Bool, linkVerified:Bool = false, usbConnected:Bool = true) -> (pair:String, assistant:String) {
+    static func labels(_ state:Status?, other:Bool, repair:Bool = false, linkVerified:Bool = false, usbConnected:Bool = true,
+                       companionConnected:Bool = false) -> (pair:String, assistant:String) {
         let pair: String
         if let state {
             if other { pair = "未配对" }
@@ -168,23 +170,19 @@ final class DirectSession: ObservableObject {
             else if state.paired && !state.online && !(usbConnected && state.usbPairingVerified == true) && !linkVerified { pair = "待核验" }
             else { pair = state.paired ? "已配对" : "未配对" }
         } else { pair = "检测中" }
-        if checkingHelper { return (pair, "检查助手") }
-        if failed { return (pair, "检查失败") }
-        if pair == "待核验" { return (pair, "未连接") }
-        guard pair == "已配对" else { return (pair, pair) }
-        return (pair, state?.online == true ? "已连接" : "未连接")
+        return (pair, companionConnected ? "已连接" : "未连接")
     }
 
     private func labels(_ model: Model) -> (pair:String, assistant:String) {
-        let current = model.link.target ?? model.link.autoToken ?? ""
+        let current = model.link.target ?? ""
         let paired = status?.headsetToken ?? ""
-        let other = !current.isEmpty && !paired.isEmpty && current != paired
+        let other = isOtherHeadset(model)
         if model.link.wifiPairingRevoked == true && status?.awaitingConfirmation != true {
-            return ("未配对", "未配对")
+            return ("未配对", "未连接")
         }
         return Self.labels(status, other:other, repair:model.currentPairingNeedsRepair,
-                    checkingHelper:model.busy == "repair-companion", failed:model.failedCompanionToken != nil,
-                    linkVerified:model.link.pairingVerified == true && !current.isEmpty && current == paired, usbConnected:model.link.usbConnected)
+                    linkVerified:model.link.pairingVerified == true && !current.isEmpty && current == paired,
+                    usbConnected:model.link.usbConnected, companionConnected:model.link.companionConnected(status))
     }
 
     func pairingText(_ model: Model) -> String { labels(model).pair }
@@ -337,7 +335,7 @@ struct DirectLinkRows: View {
                     .help(hint)
                 DeskAction(hasPairing ? "核验配对" : "USB 配对",icon:"link",loading:session.pendingOperation == "pair" || session.pairingAwaitingStatus || session.status?.awaitingConfirmation == true) { model.showDirectPairing() }
                     .frame(width:100)
-                    .disabled(model.link.autoAvailable != true || model.busy == "repair-companion"
+                    .disabled(model.link.autoAvailable != true || ["repair-companion","check-companion","update-companion"].contains(model.connectionOperation)
                               || session.pairingAwaitingStatus || session.status?.awaitingConfirmation == true)
                     .help(hint)
                 if hasPairing {

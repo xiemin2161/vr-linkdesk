@@ -25,6 +25,11 @@ class SleepMenuTests(unittest.TestCase):
         for seconds in desk._SLEEP_LEVELS:
             self.assertEqual(desk._sleep_controls(self.tree, seconds), ("n_" + seconds, True))
 
+    def test_reject_cross_window_sleep_button(self):
+        self.popup()
+        next(n for n in self.tree["nodes"] if n["id"] == "n_10")["windowId"] = 3
+        self.assertIsNone(desk._sleep_controls(self.tree, "10"))
+
     def test_reject_incomplete_or_split_menu(self):
         self.popup()
         self.tree["nodes"][-2]["parentNodeId"] = "n_other"

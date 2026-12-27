@@ -2,11 +2,11 @@
 
 在 Mac 和 Windows 上连接 PICO 或 Quest 头显，安装应用、传输文件、清理存储空间。支持 PICO 网页投屏的头显还可以把画面传到电脑上，直接截图或录屏。
 
-已配对的头显通过 Wi-Fi 连上电脑后，电脑会自动检查头显助手。若助手版本低于电脑端内置版本，核验设备和签名后会保留数据升级，无需重新插线或配对。
+从 0.105.1 起，插入 USB 或通过已配对的 Wi-Fi 连接头显时，电脑会自动检查一次头显助手，有旧版就保留数据升级。也可在「我的设备 → 更多操作 → 头显助手连接」手动检查更新。
 
 头显重启后，请手动打开头显助手。若已启用「连上 Wi-Fi 时自动开启无线调试」，等待助手恢复无线调试。若仍显示「未开启」，点击「开启无线调试」。保持电脑客户端运行并开启自动重连。
 
-[下载安装](#下载-01040) · [设备兼容性](#设备兼容性) · [首次连接](#首次连接) · [常见问题](#常见问题) · [更新日志](CHANGELOG.md)
+[下载安装](#下载-01051) · [设备兼容性](#设备兼容性) · [首次连接](#首次连接) · [常见问题](#常见问题) · [更新日志](CHANGELOG.md)
 
 ## 头显实时投屏
 
@@ -16,34 +16,32 @@
 
 本文图片均为 Mac 客户端 0.83.3 连接 PICO Space Pro 时的实拍截图。后续版本的界面可能已有调整。
 
-## 下载 0.104.0
+## 下载 0.105.1
 
-**从 0.103.1 升级到 0.104.0**　只需下载对应平台的增量包。首次安装或从其他版本升级，请选择完整包。 [增量安装步骤](docs/增量更新.md)
+**从 0.104.0 升级到 0.105.1**　只需下载对应平台的增量包。首次安装或从其他版本升级，请选择完整包。 [增量安装步骤](docs/增量更新.md)
 
-| 平台 | 完整包 | 0.103.1 → 0.104.0 增量包 |
+| 平台 | 完整包 | 0.104.0 → 0.105.1 增量包 |
 | --- | --- | --- |
-| Mac（Apple Silicon，macOS 14 及以上） | [DMG · 185.82 MB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.104.0/VR-LinkDesk-macOS-arm64-0.104.0.dmg) | [ZIP · 13.25 MB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.104.0/VR-LinkDesk-macOS-arm64-from-0.103.1-to-0.104.0-Delta.zip) |
-| Windows 10 / 11（x64） | [EXE · 176.94 MB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.104.0/VR-LinkDesk-Windows-x64-0.104.0-Setup.exe) | [EXE · 8.94 MB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.104.0/VR-LinkDesk-Windows-x64-from-0.103.1-to-0.104.0-Delta.exe) |
-| 通用头显助手（Android 11 及以上，ARM64） | [APK · 28.16 MB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.104.0/VR-LinkDesk-PICO-arm64-0.104.0.apk) | [ZIP · 3.85 MB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.104.0/VR-LinkDesk-PICO-arm64-from-0.103.1-to-0.104.0-Delta.zip) |
+| Mac（Apple Silicon，macOS 14 及以上） | [DMG · 185.82 MB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.105.1/VR-LinkDesk-macOS-arm64-0.105.1.dmg) | [ZIP · 13.30 MB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.105.1/VR-LinkDesk-macOS-arm64-from-0.104.0-to-0.105.1-Delta.zip) |
+| Windows 10 / 11（x64） | [EXE · 176.87 MB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.105.1/VR-LinkDesk-Windows-x64-0.105.1-Setup.exe) | [EXE · 9.07 MB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.105.1/VR-LinkDesk-Windows-x64-from-0.104.0-to-0.105.1-Delta.exe) |
+| 通用头显助手（Android 11 及以上，ARM64） | [APK · 28.16 MB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.105.1/VR-LinkDesk-PICO-arm64-0.105.1.apk) | [ZIP · 3.85 MB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.105.1/VR-LinkDesk-PICO-arm64-from-0.104.0-to-0.105.1-Delta.zip) |
 
-Windows 可直接运行增量安装程序。Mac 和头显的增量 ZIP 需要先重建应用。使用电脑端时，可通过 USB 自动同步内置头显助手。
+Windows 可直接运行增量安装程序。Mac 和头显的增量 ZIP 需要先重建应用。已安装头显助手时，可通过 USB 或已配对的 Wi-Fi 连接同步电脑端内置版本。
 
-**本版变化**　Mac、Windows 和头显助手新增 GitHub 官方直连更新。版本接口受限时，应用会尝试从官方发布页和校验清单获取更新信息。较大文件支持最多四路并行下载，下载中断后可续传。
+**本版变化**　修复 PICO Space Pro 开启「保持头显唤醒」后摘下仍会休眠的问题。Mac 和 Windows 通过 USB 或 Wi-Fi 自动更新助手，检查失败后可手动重试。
 
-新直连功能在安装 0.104.0 后生效。如果旧版无法在线更新，请先手动下载对应平台的安装包。
-
-[GitHub 发布页](https://github.com/xiemin2161/vr-linkdesk/releases/tag/v0.104.0) · [SHA-256 校验文件](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.104.0/SHA256SUMS.txt)
+[GitHub 发布页](https://github.com/xiemin2161/vr-linkdesk/releases/tag/v0.105.1) · [SHA-256 校验文件](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.105.1/SHA256SUMS.txt)
 
 <details>
 <summary>查看六个安装包的 SHA-256</summary>
 
 ```text
-5db9eb1773ceb6a2d65fee10772d652595e1e923da3a19713b19163137542cb1  VR-LinkDesk-macOS-arm64-0.104.0.dmg
-08cf9834a4d294273da787bbbe1990a8a8b3f10387c9fe48a4c0b10db5387190  VR-LinkDesk-Windows-x64-0.104.0-Setup.exe
-89782596744ab5a876cb019dac9bd69889dca3431fec7b65cb207defe922a834  VR-LinkDesk-PICO-arm64-0.104.0.apk
-98b40a25c8496c98e2a67011394a7fc3f1e8331523053fb8674ecb07dc052ef4  VR-LinkDesk-macOS-arm64-from-0.103.1-to-0.104.0-Delta.zip
-533dc59d23e443434b2bc38be53377837af2d924e4026b132ec2f468eb16386d  VR-LinkDesk-Windows-x64-from-0.103.1-to-0.104.0-Delta.exe
-96021c8ad99087bd61ddd0b13c416f64d32eb39851d3a353a6d79638c067c93d  VR-LinkDesk-PICO-arm64-from-0.103.1-to-0.104.0-Delta.zip
+937b1909ebd83f7292b2f355e9921684f0303c5fc9526f4a89fa470ee7cf5b5a  VR-LinkDesk-macOS-arm64-0.105.1.dmg
+6e1eaf12700ae066bed4c6981bf89e8af2db03b202699e8edfdf1c728c3835a0  VR-LinkDesk-Windows-x64-0.105.1-Setup.exe
+e8569fb091a3c52ac114072c3228a126834d6abd53e5d0125072555f3f50af44  VR-LinkDesk-PICO-arm64-0.105.1.apk
+0fc31fe15393210e1db15390e234ab5f881d77919399bb22ce18f079d556e941  VR-LinkDesk-macOS-arm64-from-0.104.0-to-0.105.1-Delta.zip
+4e8c444a11738c0ea79d4044cb43f0a6da466169945c8ac8b7ada7a26c8149c1  VR-LinkDesk-Windows-x64-from-0.104.0-to-0.105.1-Delta.exe
+05a2ac686110f2c7a4d94dc06ec8446b11cfda34fb49738d429679e9915b7b1a  VR-LinkDesk-PICO-arm64-from-0.104.0-to-0.105.1-Delta.zip
 ```
 
 </details>
@@ -79,9 +77,13 @@ DMG 内的 Mac 应用使用 Apple Development 签名，公证状态尚未确认�
 4. 让头显和电脑接入同一可信局域网。第 3 步电脑端只显示状态，没有开启按钮；若头显原本已经开启且服务就绪，会直接自动显示「已开启」，不要关闭重开。否则打开头显助手点击「开启无线调试」并等待显示「已开启」，期间不要重复点击。电脑端第 4 步「连接」启用后再点击连接。
 5. 等到第 4 步显示「已连接」后，可在第 5 步点击「开启自动重连」，然后拔线。「已配对」表示配对确认完成，Wi-Fi 是否连通要单独看第 4 步状态。
 
-**如何同步头显助手版本？** 从 0.87.0 起，启动电脑端时已插线或重新接入 USB 后，电脑会核验唯一已授权头显上的助手。版本与电脑内置 APK 一致时跳过安装。头显版本较低时，电脑会使用内置 APK 覆盖安装，保留应用数据和原有配对，并再次核验签名、版本和入口。此过程无需联网，无需重新配对。若头显版本较高，电脑端只在右上角提示升级电脑客户端，不会安装或降级助手。
+**如何保持头显唤醒？** 在 PICO Space Pro 上，保持已配对电脑的 VR LinkDesk 运行，确认助手已连接且 USB 或 Wi-Fi 调试可用。在头显助手打开「保持头显唤醒」，确认已开启后再摘下。测试结束请在断开电脑前关闭开关，恢复原息屏时间。
 
-已登记头显缺少助手时仍会自动补装，原配对可能需要重新确认。新头显尚未安装助手时，请通过「USB 配对」确认安装。签名不符或无法确认唯一设备时会停止。检查失败后可重新连接 USB，保持连接时电脑也会稍后重试。
+**如何更新头显助手？** Mac 和 Windows 都内置头显助手。连接 USB 或已配对的 Wi-Fi 时，电脑会核验设备、签名和版本。助手版本较低时保留应用数据和配对升级，版本一致时跳过，版本更高时不会降级。两条连接同时可用时优先使用 USB。
+
+同一次连接检查失败后不会定时重试。要立即重试，请打开「我的设备 → 更多操作」，在「头显助手连接」旁点击「检查更新」，有更新时再点击升级。更新检查失败不会改变助手连接状态。
+
+已登记头显缺少助手时，通过 USB 自动补装，原配对可能需要重新确认。新头显请通过 USB 配对确认安装。签名不符或无法确认唯一目标时会停止。
 
 **头显开启无线调试失败或又关闭？** 先完成电脑端第 2 步配对并准备，保持 USB 连接并确认头显已接入 Wi-Fi，再在头显助手点击一次「开启无线调试」，等待显示「已开启」。等待期间按钮保持原文案并禁用；权限、Wi-Fi 未授权、系统回退和服务未启动会分别提示，不要连续点击。如果系统仍回退，请提交头显型号、系统版本和操作日志。其他系统的网络授权入口取决于固件，没有可用入口时继续使用 USB。电脑端没有开启按钮，助手在线也不能证明无线调试已连接。
 
@@ -151,7 +153,7 @@ DMG 内的 Mac 应用使用 Apple Development 签名，公证状态尚未确认�
 
 **如何手动选择安装包？** 在 GitHub 发布页查看文件名。首次安装或跳过多个版本时，选择完整的 DMG、Setup.exe 或 APK。当前版本与增量包起始版本一致时，选择对应平台带有 `from-当前版本-to-目标版本-Delta` 的文件，先用同一发布页的 `SHA256SUMS.txt` 核对摘要。0.101.3 及更早版本的内置更新器只识别全量包。[查看各平台增量安装步骤](docs/增量更新.md)
 
-**旧版点击更新提示任务占用？** 请先结束进行中的操作再重试。若仍被拦截，退出客户端，从[下载区](#下载-01040)手动下载对应安装包。Mac 请先退出应用再替换，Windows 使用原安装目录。
+**旧版点击更新提示任务占用？** 请先结束进行中的操作再重试。若仍被拦截，退出客户端，从[下载区](#下载-01051)手动下载对应安装包。Mac 请先退出应用再替换，Windows 使用原安装目录。
 
 ![客户端设置](docs/screenshots/0.83.7/mac-settings.png)
 
@@ -159,7 +161,7 @@ DMG 内的 Mac 应用使用 Apple Development 签名，公证状态尚未确认�
 
 **只接了一台头显，为什么提示无法唯一确认 USB 设备？** 其他安卓设备也可能出现在调试列表里。客户端会逐台核验型号和序列号，再确认有线连接。键盘、鼠标和 U 盘无需拔下。若仍无法连接，请在「我的设备」刷新一次，再到「操作日志 → 连接与配对」展开本次记录，点击「复制诊断信息」。分享前请检查复制内容。[查看排障说明](docs/使用与排障.md)
 
-**PICO 4 Ultra 提示要求 API 35？** 请使用本页提供的 0.104.0 通用助手。旧版空间包要求 API 35，新版最低要求 API 30。若仍被拒绝，请在 [Issue #2](https://github.com/xiemin2161/vr-linkdesk/issues/2) 提供系统版本和脱敏后的报错。
+**PICO 4 Ultra 提示要求 API 35？** 请使用本页提供的 0.105.1 通用助手。旧版空间包要求 API 35，新版最低要求 API 30。若仍被拒绝，请在 [Issue #2](https://github.com/xiemin2161/vr-linkdesk/issues/2) 提供系统版本和脱敏后的报错。
 
 **电脑看不到头显？** 先确认数据线支持传输，再检查头显内是否授权 USB 调试。排查时只连接一台头显。
 

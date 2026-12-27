@@ -151,8 +151,10 @@ def _sleep_controls(snapshot, seconds, current="-1"):
         if label not in expected or not parent or not parent.get("clickable"):
             continue
         if parent["windowId"] != selector["windowId"]:
-            groups.setdefault(parent.get("parentNodeId"), []).append((label, parent))
-    if not any(n.get("parentNodeId") == selector["id"] and "".join((n.get("text") or "").split()) == labels.get(current, "永不") for n in nodes.values()):
+            if node.get("windowId") != parent["windowId"]:
+                return None
+            groups.setdefault((parent["windowId"], parent.get("parentNodeId")), []).append((label, parent))
+    if not any(n.get("windowId") == selector["windowId"] and n.get("parentNodeId") == selector["id"] and "".join((n.get("text") or "").split()) == labels.get(current, "永不") for n in nodes.values()):
         return None
     if not groups:
         control = selector
@@ -213,7 +215,7 @@ def test_awake(token, action):
     probe = ("dumpsys app_function | grep -F " + shlex.quote(function)
              + " >/dev/null && getprop persist.psensor.screenoff.delay && echo supported || echo unavailable")
     def read():
-        raw = adb("shell", probe, timeout=8).splitlines()
+        raw = adb("shell", probe, verify=True, timeout=8).splitlines()
         if not raw or raw[-1] != "supported":
             return None
         value = raw[0] if len(raw) > 1 else ""
@@ -224,11 +226,11 @@ def test_awake(token, action):
     current = read()
     if current is None:
         return unsupported
+    if not current:
+        raise RuntimeError("未读到原息屏时间，已保留头显设置。")
     if action == "status":
         return dict(supported=True, enabled=current == "-1", message="")
     enable = action == "on"
-    if not current:
-        raise RuntimeError("未读到原息屏时间，已保留头显设置。")
     if enable and current != "-1":
         adb("shell", "settings", "put", "global", _SLEEP_KEY, current, verify=True, timeout=6)
         if adb("shell", "settings", "get", "global", _SLEEP_KEY, timeout=6) != current:

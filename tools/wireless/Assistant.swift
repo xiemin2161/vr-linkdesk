@@ -73,6 +73,11 @@ enum CompanionVersionCheck:String {
     }
 }
 
+struct CompanionConnection: Equatable {
+    let token: String
+    let transport: String
+}
+
 struct Link: Decodable {
     var companionVersion:String?
 
@@ -117,15 +122,34 @@ struct Link: Decodable {
     var autoToken: String?
     var usbSession: String?
     var companionState: String?
+    var companionRunning: Bool?
     var target: String? { (online || usb) && token?.isEmpty == false ? token : nil }
     var usbConnected: Bool { usb && target != nil }
     var usbHelp: String { usb ? "USB 调试已授权。" : usbHint ?? "使用 USB 数据线连接头显。" }
     var wifiConnected: Bool { online && target != nil }
     var companionCheckToken: String? {
-        if usb { return autoToken?.isEmpty == false ? autoToken : nil }
+        guard wifiPairingRevoked != true else { return nil }
+        if usb {
+            let connected = autoToken?.isEmpty == false ? autoToken : target
+            guard let connected, target == nil || target == connected else { return nil }
+            return connected
+        }
         guard wifiConnected, enrolled, pairingVerified == true,
-              wifiPairingRevoked != true, wifiVerificationPending != true else { return nil }
-        return token
+              wifiVerificationPending != true else { return nil }
+        return target
+    }
+    var companionConnection: CompanionConnection? {
+        guard let token = companionCheckToken else { return nil }
+        return CompanionConnection(token:token,transport:usb ? "usb:" + (usbSession ?? "") : "wifi:" + endpoint)
+    }
+    func companionTarget(_ status:DirectSession.Status?) -> String? {
+        guard let target = companionCheckToken, status?.awaitingConfirmation != true else { return nil }
+        if let peer = status?.headsetToken, !peer.isEmpty, peer != target { return nil }
+        return target
+    }
+    func companionConnected(_ status:DirectSession.Status?) -> Bool {
+        guard let target = companionTarget(status) else { return false }
+        return companionRunning == true || (status?.online == true && status?.verifiedHeadsetToken == target)
     }
     var canConnect: Bool { wifiPairingRevoked != true && (usb ? live : enrolled && !endpoint.isEmpty) }
     var title: String {
@@ -2820,7 +2844,6 @@ final class Model: ObservableObject {
     @Published var ready = false
     @Published private(set) var autoReconnectActive = false
     @Published var directPairingToken: String?
-    @Published var directBusy = false
     @Published fileprivate var navigation: (id:UUID,page:Page,step:DeviceFlowStepID?,assistant:Bool)?
     fileprivate func navigate(_ page:Page, step:DeviceFlowStepID? = nil, assistant:Bool = false) {
         navigation = (UUID(),page,step,assistant)
@@ -2853,16 +2876,78 @@ final class Model: ObservableObject {
             code:code,message:message,terminal:true)
         toast(message,error:!confirmed,info:cancelling && confirmed)
     }
-    private var checkedUSBSession: String?
+    private var checkedCompanionConnection: CompanionConnection?
+    @Published private var repairedHeadsets = Set(UserDefaults.standard.stringArray(forKey:"repairedHeadsets") ?? [])
     @Published private var availableCompanionToken:String?
+    private var availableCompanionGeneration:String?
     private(set) var companionAnimationStart = Date()
     var companionUpdateAvailable:Bool {
-        availableCompanionToken != nil && availableCompanionToken == link.companionCheckToken
+        availableCompanionToken != nil && availableCompanionToken == link.companionTarget(directSession?.status) &&
+            availableCompanionGeneration == directSession?.status?.pairingGeneration
     }
-    private var retryCompanionAfter = Date.distantPast
-    @Published private(set) var checkedCompanionToken: String?
-    @Published private(set) var failedCompanionToken: String?
-    @Published private var repairedHeadsets = Set(UserDefaults.standard.stringArray(forKey:"repairedHeadsets") ?? [])
+
+    func clearCompanionOffer() {
+        availableCompanionToken = nil
+        availableCompanionGeneration = nil
+    }
+
+    private func finishCompanionOperation(_ op:String, token:String?, message:String, problem:Bool) {
+        guard let token, link.companionTarget(directSession?.status) == token else {
+            clearCompanionOffer()
+            toast("头显连接已变化，请重新检查助手更新。",error:true)
+            return
+        }
+        if problem {
+            toast((op == "check-companion" ? "检查头显助手失败，" : "更新头显助手失败，") + message,error:true)
+        } else if op == "update-companion" {
+            clearCompanionOffer()
+            toast(message.isEmpty ? "头显助手更新完成。" : message,info:message.contains("版本更高"))
+        } else if let check = CompanionVersionCheck(rawValue:message) {
+            clearCompanionOffer()
+            if check == .available {
+                availableCompanionGeneration = directSession?.status?.pairingGeneration
+                availableCompanionToken = token
+            }
+            toast(check.message,error:check == .missing,info:check == .newer || check == .available)
+        } else {
+            toast("未能识别头显助手版本，请重新检查。",error:true)
+        }
+    }
+    var companionCandidate: CompanionConnection? {
+        guard ready, !linkCheckPending, !working, busy.isEmpty, !polling, directSession?.pending == nil,
+              directSession?.pairingAwaitingStatus != true, directSession?.status?.awaitingConfirmation != true,
+              directPairingToken == nil, let connection = link.companionConnection,
+              link.companionTarget(directSession?.status) == connection.token,
+              connection != checkedCompanionConnection else { return nil }
+        return connection
+    }
+
+    private func observeCompanionConnection(_ current:Link) {
+        if current.companionConnection == nil && current.wifiVerificationPending != true {
+            checkedCompanionConnection = nil
+        }
+        if current.companionTarget(directSession?.status) != availableCompanionToken {
+            clearCompanionOffer()
+        }
+    }
+
+    private func checkCompanionIfNeeded() {
+        guard let connection = companionCandidate else { return }
+        checkedCompanionConnection = connection
+        perform("repair-companion",token:connection.token)
+    }
+
+    var currentPairingNeedsRepair: Bool {
+        guard let token = link.target else { return false }
+        return repairedHeadsets.contains(token)
+    }
+
+    func acknowledgeVerifiedPairing(_ token: String) {
+        if repairedHeadsets.remove(token) != nil {
+            UserDefaults.standard.set(repairedHeadsets.sorted(),forKey:"repairedHeadsets")
+        }
+    }
+
     private var polling = false
     private var statusFailures = 0
     @Published private(set) var linkCheckPending = false
@@ -2950,7 +3035,8 @@ final class Model: ObservableObject {
         if let pendingAction { return pendingAction }
         if busy == "select-usb" { return "正在核验所选头显…" }
         if busy == "auto-on" { return "正在设置无线调试自动重连…" }
-        if busy == "repair-companion" { return "正在检查头显助手…" }
+        if busy == "check-companion" || busy == "repair-companion" { return "正在检查头显助手…" }
+        if busy == "update-companion" { return "正在更新头显助手…" }
         if busy == "auto-off" { return "正在关闭自动重连…" }
         if readingQR { return "正在截取头显画面并识别二维码…" }
         if !cleaning.isEmpty && !["state","auto"].contains(cleaning) { return "正在处理空间管理任务…" }
@@ -3037,37 +3123,10 @@ final class Model: ObservableObject {
         } catch { DispatchQueue.main.async { self.toast(error.localizedDescription,error:true) } } }
     }
 
-    var companionCandidate: String? {
-        guard ready, !working, busy.isEmpty, !polling, !directBusy,
-              directPairingToken == nil,
-              let token = link.companionCheckToken,
-              token != checkedCompanionToken || (link.usb && link.usbSession != checkedUSBSession) ||
-              (failedCompanionToken == token && Date() >= retryCompanionAfter) else { return nil }
-        return token
-    }
-
-    var currentPairingNeedsRepair: Bool {
-        guard let token = link.usb ? link.autoToken : link.token, !token.isEmpty else { return false }
-        return repairedHeadsets.contains(token)
-    }
-
-    func checkCompanion(_ token: String) {
-        guard companionCandidate == token else { return }
-        checkedUSBSession = link.usbSession
-        checkedCompanionToken = token
-        perform("repair-companion",token:token)
-    }
-
-    func acknowledgeVerifiedPairing(_ token: String) {
-        if repairedHeadsets.remove(token) != nil {
-            UserDefaults.standard.set(repairedHeadsets.sorted(),forKey:"repairedHeadsets")
-        }
-    }
-
     func showDirectPairing() {
         guard directPairingToken == nil else { return }
-        guard busy != "repair-companion" else {
-            toast("正在检查头显助手，请稍候再配对。",info:true)
+        guard !["repair-companion","check-companion","update-companion"].contains(connectionOperation) else {
+            toast("正在处理头显助手，请稍候再配对。",info:true)
             return
         }
         guard link.autoAvailable == true, let token = link.autoToken, !token.isEmpty else {
@@ -3096,10 +3155,15 @@ final class Model: ObservableObject {
                 return
             }
         }
-        let companionOperation = op == "repair-companion" || op == "check-companion" || op == "update-companion"
-        if op == "auto-on" || op == "auto-later" || companionOperation || op == "prepare" {
+        let automaticCompanion = op == "repair-companion"
+        let companionOperation = op == "check-companion" || op == "update-companion"
+        if op == "update-companion", !companionUpdateAvailable {
+            toast("请先检查头显助手更新。",info:true)
+            return
+        }
+        if op == "auto-on" || op == "auto-later" || companionOperation || automaticCompanion || op == "prepare" {
             let usableAutoToken = link.autoToken?.isEmpty == false ? link.autoToken : link.target
-            let expected = companionOperation ? link.companionCheckToken :
+            let expected = (companionOperation || automaticCompanion) ? link.companionTarget(directSession?.status) :
                 (op == "auto-on" ? usableAutoToken : link.autoToken)
             guard let token, !token.isEmpty, token == expected else {
                 if companionOperation { toast("头显连接已变化，请重新检查助手更新。",error:true) }
@@ -3109,13 +3173,13 @@ final class Model: ObservableObject {
             }
         }
         let revision = directSession?.revision
-        if companionOperation { companionAnimationStart = Date() }
+        if companionOperation || automaticCompanion { companionAnimationStart = Date() }
         if quiet {
             guard directSession?.pending == nil else { return }
             polling = true
         } else {
             busy = op
-            if op != "repair-companion" { notice = "" }
+            if !automaticCompanion { notice = "" }
         }
         let earliestFinish = DispatchTime.now() + ((op == "check-companion" || op == "update-companion") ? 0.7 : 0)
         let manual = op == "connect" ? beginRecordedTask("连接与配对",menu ? "菜单 · 手动连接 Wi-Fi" : "手动连接 Wi-Fi") : cancellingTask
@@ -3147,7 +3211,8 @@ final class Model: ObservableObject {
                 let cancelled = self.cancellingConnection && op == "connect"
                 let cancelling = cancelled || cancellingTask != nil
                 if cancelled { self.cancellingConnection = false }
-                if op == "repair-companion", !problem, message == "已补装 VR LinkDesk 头显助手。", let token {
+                var observedConnection = false
+                if automaticCompanion, !problem, message == "已补装 VR LinkDesk 头显助手。", let token {
                     self.repairedHeadsets.insert(token)
                     UserDefaults.standard.set(self.repairedHeadsets.sorted(),forKey:"repairedHeadsets")
                 }
@@ -3163,28 +3228,24 @@ final class Model: ObservableObject {
                         } else {
                             self.toast("设备状态已变化，请重新操作。",info:true)
                         }
+                    } else if observedConnection {
+                        self.checkCompanionIfNeeded()
                     }
                 }
                 if revision != self.directSession?.revision ||
                     (generation?.isEmpty == false && generation != self.directSession?.status?.pairingGeneration) {
                     if let manual { self.finishConnection(manual,cancelling:cancelling,confirmed:false) }
-                    else if !quiet { self.toast("配对状态已变化，正在重新核验。",info:true) }
+                    else if companionOperation { self.clearCompanionOffer(); self.toast("配对状态已变化，正在重新核验。",info:true) }
+                    else if !quiet && !automaticCompanion { self.toast("配对状态已变化，正在重新核验。",info:true) }
                     if self.queued == nil { self.perform(quiet:true) }
                     return
                 }
                 switch result {
                 case .success(let current):
-                    if current.companionCheckToken != self.availableCompanionToken || current.wifiPairingRevoked == true ||
-                        (companionOperation && !problem) { self.availableCompanionToken = nil }
+                    observedConnection = true
+                    self.observeCompanionConnection(current)
                     self.statusFailures = 0
                     self.linkCheckPending = false
-                    if current.companionCheckToken != self.failedCompanionToken {
-                        self.failedCompanionToken = nil
-                    }
-                    if op == "repair-companion", let token, current.companionCheckToken == token {
-                        self.retryCompanionAfter = Date().addingTimeInterval(30)
-                        self.failedCompanionToken = problem ? token : nil
-                    }
                     self.lastLinkCheck = Date()
                     if current.wifiPairingRevoked == true {
                         self.savedIdentity = nil
@@ -3199,25 +3260,21 @@ final class Model: ObservableObject {
                         }
                     }
                     self.observeConnection(current,refresh:op == "status" && !quiet,menu:menu)
-                    if current.companionCheckToken == nil { self.checkedCompanionToken = nil }
                     let changed = self.link.target != current.target
                     self.link = current; self.ready = true
                     self.autoReconnectActive = current.autoActive == true
                     if changed { self.appsRequest = UUID(); if self.appsRequestTarget != nil { self.loadingApps = false }; self.appsRequestTarget = nil; self.appsLoadedFor = nil; self.invalidateDirectories(); self.apps = []; self.info = nil; self.report = nil; self.autoTarget = nil; self.storages = [StorageTarget(id:"internal",name:"内部存储",root:"/sdcard",kind:"internal",installLocation:1)]; self.selectedStorageID = "internal" }
                     if changed, let target = current.target, !self.installingUpdate { self.preloadRoot(target) }
                     if !self.installingUpdate { self.readInfo(); self.loadStorages() }
-                    if op == "check-companion" || op == "update-companion" {
-                        if problem {
-                            self.toast((op == "check-companion" ? "检查头显助手失败，" : "更新头显助手失败，") + message,error:true)
-                        } else if current.companionCheckToken != token || current.wifiPairingRevoked == true {
-                            self.toast("头显连接已变化，请重新检查助手更新。",error:true)
-                        } else if op == "update-companion" {
-                            self.toast(message.isEmpty ? "头显助手更新完成。" : message,info:message.contains("版本更高"))
-                        } else if let check = CompanionVersionCheck(rawValue:message) {
-                            if check == .available { self.availableCompanionToken = token }
-                            self.toast(check.message,error:check == .missing,info:check == .newer || check == .available)
-                        } else {
-                            self.toast("未能识别头显助手版本，请重新检查。",error:true)
+                    if companionOperation {
+                        self.finishCompanionOperation(op,token:token,message:message,problem:problem)
+                        return
+                    }
+                    if automaticCompanion {
+                        if !problem { self.clearCompanionOffer() }
+                        if self.notice.isEmpty && (problem || message == "已补装 VR LinkDesk 头显助手。" ||
+                            message == "已同步内置头显助手，已保留原有数据。" || message == "头显助手版本更高，请升级电脑客户端。") {
+                            self.toast(message,error:problem)
                         }
                         return
                     }
@@ -3245,7 +3302,7 @@ final class Model: ObservableObject {
                         }
                     } else if let failure = current.refreshFailure(op:op, quiet:quiet) {
                         self.toast(failure, error:true)
-                    } else if !message.isEmpty && (op != "repair-companion" || self.notice.isEmpty && (problem || message == "已补装 VR LinkDesk 头显助手。" || message == "已同步内置头显助手，已保留原有数据。" || message == "头显助手版本更高，请升级电脑客户端。")) {
+                    } else if !message.isEmpty {
                         self.toast(message, error:problem)
                     }
                     if !problem { completed?(current) }
@@ -3253,12 +3310,19 @@ final class Model: ObservableObject {
                     if changed && self.showingApps && !self.installingUpdate { self.loadApps() }
                 case .failure(let error):
                     if let manual { self.finishConnection(manual,cancelling:cancelling,confirmed:false) }
-                    let preserveFeedback = quiet || (op == "repair-companion" && !self.notice.isEmpty)
-                    if self.acceptStatusFailure(error,actionError:problem ? message : nil,quiet:preserveFeedback) { return }
+                    if companionOperation {
+                        self.finishCompanionOperation(op,token:token,message:message,problem:problem)
+                        return
+                    }
+                    if automaticCompanion {
+                        if !problem { self.clearCompanionOffer() }
+                        if self.notice.isEmpty && problem { self.toast(message,error:true) }
+                        return
+                    }
+                    if self.acceptStatusFailure(error,actionError:problem ? message : nil,quiet:quiet) { return }
                     self.statusFailures = 0
                     self.ready = false
-                    self.failedCompanionToken = nil
-                    self.checkedCompanionToken = nil
+                    self.clearCompanionOffer()
                     self.appsRequest = UUID(); if self.appsRequestTarget != nil { self.loadingApps = false }; self.appsRequestTarget = nil
                     self.link = Link(); self.appsLoadedFor = nil; self.invalidateDirectories(); self.info = nil; self.apps = []; self.report = nil; self.autoTarget = nil
                 }
@@ -3354,7 +3418,7 @@ private struct AssistantConnectionHelp: View {
         .sheet(isPresented:$presented) {
             VStack(alignment:.leading,spacing:10) {
                 Text("头显助手连接说明").font(.title2.bold())
-                Text("“未连接”表示这台电脑还没与头显助手建立通信。“待核验”表示本机有配对记录，仍需头显确认。只要 USB 或 Wi-Fi 调试已连接，仍可安装和卸载应用、管理文件、清理空间、截图和录屏。")
+                Text("USB 或 Wi-Fi 已连接且头显助手正在运行时，这里显示“已连接”。配对状态和助手版本检查结果各自显示。USB 或 Wi-Fi 调试已连接时，可安装和卸载应用、管理文件、清理空间、截图和录屏。")
                 Text("以下操作需要头显助手通信").font(.headline).padding(.top,4)
                 Text("• 每台头显只配对一台电脑。更换电脑前，请在头显助手中解除原配对。")
                 Text("• 可在头显上切换“保持头显唤醒”。")
@@ -3699,16 +3763,16 @@ struct DevicePage: View {
                                 DeskAction("关闭头显无线调试",icon:"power",role:.destructive,
                                            loading:model.connectionOperation == "off") { confirmationKey = pairingKey; confirmWirelessOff = true }
                                     .disabled(!flow.canCloseHeadsetWireless)
-                                let checking = ["check-companion","repair-companion"].contains(model.connectionOperation)
+                                let checking = ["repair-companion","check-companion"].contains(model.connectionOperation)
                                 let installing = model.connectionOperation == "update-companion"
                                 let available = model.companionUpdateAvailable
-                                DeskUpdateButton(title:installing ? "正在更新头显助手" : checking ? "正在检查头显助手" : available ? "更新头显助手" : "检查助手更新",
+                                DeskUpdateButton(title:installing ? "正在更新头显助手" : checking ? "正在检查头显助手" : available ? "更新头显助手" : "检查头显助手更新",
                                                  checking:checking,installing:installing,available:available,progress:nil,
                                                  started:model.companionAnimationStart) {
-                                    if let token = s.companionCheckToken {
+                                    if let token = s.companionTarget(direct.status) {
                                         model.perform(available ? "update-companion" : "check-companion",token:token)
                                     }
-                                }.disabled(controlsLocked || s.companionCheckToken == nil || !flow.paired)
+                                }.disabled(controlsLocked || s.companionTarget(direct.status) == nil)
                             }
                         }.frame(minHeight:32)
                         if assistantExpanded {
@@ -3783,7 +3847,7 @@ struct DevicePage: View {
             }.disabled(!flow.canUnpair || direct.status?.paired != true)
         }
         if (step.id == .usb && input.usbIssue != nil) || (step.id == .wireless && ["状态未知","正在开启"].contains(step.status)) {
-            DeskAction("重新检测",icon:"arrow.clockwise") { model.perform(); direct.refresh(model.link) }
+            DeskAction("重新检测",icon:"arrow.clockwise") { model.perform(); direct.refresh(model.link, verifyPairing:model.currentPairingNeedsRepair) }
                 .disabled(input.controlsBlocked)
         }
         if step.id == .connect && input.connectionOperation == "connect" {
@@ -3792,7 +3856,7 @@ struct DevicePage: View {
         if step.id == .auto && step.status.contains("等待重连") {
             DeskAction("立即重试",icon:"arrow.clockwise") {
                 if flow.step(.connect).isEnabled { dispatch(.connect,expectedFingerprint:expectedFingerprint) }
-                else { model.perform(); direct.refresh(model.link) }
+                else { model.perform(); direct.refresh(model.link, verifyPairing:model.currentPairingNeedsRepair) }
             }.disabled(input.controlsBlocked || !flow.paired)
         }
     }
@@ -5896,11 +5960,11 @@ private struct Dashboard: View {
         } message: {
             Text("确认后会解除头显与上一台电脑的配对，再与这台电脑配对。上一台电脑将失去访问权限，头显文件会保留。")
         }
-        .onChange(of:model.companionCandidate,initial:true) { _, token in
-            if let token { model.checkCompanion(token) }
+        .onChange(of:direct.status?.pairingGeneration) { _,_ in
+            model.clearCompanionOffer()
         }
-        .onChange(of:direct.pending,initial:true) { _, pending in
-            model.directBusy = pending != nil
+        .onChange(of:model.link.companionTarget(direct.status)) { _,_ in
+            model.clearCompanionOffer()
         }
         .onChange(of:direct.status?.verifiedHeadsetToken,initial:true) { _, token in
             if let token { model.acknowledgeVerifiedPairing(token) }
@@ -6445,7 +6509,7 @@ private final class LinkDeskAppDelegate: NSObject, NSApplicationDelegate, NSWind
     @objc private func refreshDevices() {
         guard !model.working, model.connectionOperation.isEmpty, direct.pending == nil else { return }
         model.perform(menu:true)
-        direct.refresh(model.link,verifyPairing:model.currentPairingNeedsRepair)
+        direct.refresh(model.link, verifyPairing:model.currentPairingNeedsRepair)
     }
     @objc private func toggleConnection() { runShortcut(.connect) }
     @objc private func toggleReconnect() { runShortcut(.auto) }

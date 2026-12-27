@@ -49,30 +49,41 @@ import Combine
         let links = CurrentValueSubject<Link,Never>(Link())
         let observer = bindMenuLogo(item, links:links.eraseToAnyPublisher())
         defer { observer.cancel() }
-        let cases: [(Bool?,Bool,Bool,Bool,Bool,Bool,Bool,String,String)] = [
-            (nil,false,false,false,false,false,false,"检测中","检测中"),
-            (false,false,false,false,false,false,false,"未配对","未配对"),
-            (false,false,true,false,false,false,false,"等待确认","等待确认"),
-            (true,false,false,false,false,false,false,"待核验","未连接"),
-            (true,true,false,false,false,false,false,"已配对","已连接"),
-            (true,true,false,true,false,false,false,"未配对","未配对"),
-            (true,true,false,false,true,false,false,"需要配对","需要配对"),
-            (true,true,false,false,false,true,false,"已配对","检查助手"),
-            (true,true,false,false,false,false,true,"已配对","检查失败"),
-            (false,false,true,false,false,true,false,"等待确认","检查助手")
+        let cases: [(Bool?,Bool,Bool,Bool,Bool,Bool,String,String)] = [
+            (nil,false,false,false,false,false,"检测中","未连接"),
+            (nil,false,false,false,false,true,"检测中","已连接"),
+            (false,false,false,false,false,true,"未配对","已连接"),
+            (true,false,false,false,false,false,"待核验","未连接"),
+            (true,true,false,false,false,true,"已配对","已连接"),
+            (true,true,false,true,false,false,"未配对","未连接"),
+            (true,true,false,false,true,true,"需要配对","已连接")
         ]
-        for (paired,online,waiting,other,repair,checking,failed,pair,helper) in cases {
+        for (paired,online,waiting,other,repair,connected,pair,assistant) in cases {
             let state = paired.map { DirectSession.Status(awakeRevision:nil,paired:$0,online:online,host:"",
-                awaitingConfirmation:waiting,usbPairingVerified:nil,pairingHint:nil,headsetToken:nil,headsetAddress:nil) }
-            let labels = DirectSession.labels(state,other:other,repair:repair,checkingHelper:checking,failed:failed)
-            precondition(labels == (pair,helper))
-            print(pair,helper)
+                awaitingConfirmation:waiting,usbPairingVerified:nil,pairingHint:nil,headsetToken:"A",headsetAddress:nil) }
+            let labels = DirectSession.labels(state,other:other,repair:repair,companionConnected:connected)
+            precondition(labels == (pair,assistant))
+            print(pair,assistant)
         }
+        var observed = Link()
+        helper.online = true
+        precondition(!observed.companionConnected(helper), "direct communication without USB or Wi-Fi debugging is not connected")
+        observed.usb = true
+        observed.autoToken = "A"
+        observed.token = "A"
+        observed.companionRunning = true
+        precondition(observed.companionConnected(nil), "running assistant over an authorized USB route")
+        precondition(!observed.companionConnected(pendingHelper), "pending pairing must not be considered connected")
+        observed.companionRunning = false
+        precondition(observed.companionConnected(helper), "matched direct online evidence")
+        observed.token = "B"; observed.autoToken = "B"; observed.companionRunning = true
+        precondition(observed.companionTarget(helper) == nil && !observed.companionConnected(helper), "identity conflict cannot claim connected")
+        observed.token = "A"; observed.autoToken = "A"; observed.wifiPairingRevoked = true
+        precondition(observed.companionTarget(helper) == nil && !observed.companionConnected(helper))
         let saved = DirectSession.Status(awakeRevision:nil,paired:true,online:false,host:"",
             awaitingConfirmation:false,usbPairingVerified:true,pairingHint:nil,headsetToken:"A",headsetAddress:nil)
         for (usb, wifi, expected) in [(true,false,"已配对"),(false,false,"待核验"),(false,true,"已配对")] {
-            precondition(DirectSession.labels(saved,other:false,repair:false,checkingHelper:false,failed:false,
-                                               linkVerified:wifi,usbConnected:usb).pair == expected)
+            precondition(DirectSession.labels(saved,other:false,linkVerified:wifi,usbConnected:usb).pair == expected)
         }
         for (usb,wifi,valid) in [(false,false,true),(false,true,true),(true,true,true),
                                  (true,false,true),(false,false,true),(true,false,true),
