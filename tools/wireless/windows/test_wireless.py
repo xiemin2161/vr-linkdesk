@@ -17,7 +17,10 @@ with patch.dict(os.environ, {"FORGE_ROOT": str(ROOT)}), \
      patch.object(sys, "path", [str(ROOT / "tools/deploy"), *sys.path]):
     spec = importlib.util.spec_from_file_location("wireless_backend", ROOT / "tools/deploy/wireless.py")
     wireless = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = wireless
     spec.loader.exec_module(wireless)
+    import tls_endpoint
+    import win_tls
 
 REAL_PAIRING_STATUS = wireless.pairing_status
 TOKEN = hashlib.sha256(b"test-serial").hexdigest()
@@ -45,6 +48,7 @@ class WirelessTests(unittest.TestCase):
             self.assertTrue(first["action"])
 
     def setUp(self):
+        self.enterContext(patch.object(tls_endpoint, "_probe", return_value=None))
         self.enterContext(patch.object(wireless, "paired_peer", return_value={"headsetToken": TOKEN, "token": "b"*64}))
         self.enterContext(patch.object(wireless, "pairing_status", return_value=1))
         self.records = {}

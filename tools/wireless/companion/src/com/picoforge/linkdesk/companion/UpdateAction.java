@@ -18,6 +18,7 @@ final class UpdateAction {
         void changed();
         void notice(String message);
         void install();
+        void confirmFull(String message, Runnable confirm);
     }
 
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -53,7 +54,16 @@ final class UpdateAction {
     void click(Context context, Observer observer) {
         if (busy) return;
         if (available == null) check(context, observer, true);
-        else download(context, observer, available);
+        else if (available.delta() != null) download(context, observer, available, false);
+        else offerFull(context, observer, available, "没有适用于当前版本的增量包。");
+    }
+
+    private void offerFull(Context context, Observer observer, CompanionUpdate update, String reason) {
+        if (!observers.contains(observer)) return;
+        String size = String.format(java.util.Locale.ROOT, "%.1f MB", update.size() / 1048576.0);
+        observer.confirmFull(reason + "是否下载 " + update.version + " 的完整安装包（" + size + "）？", () -> {
+            if (!busy && observers.contains(observer) && available == update) download(context, observer, update, true);
+        });
     }
 
     void check(Context context, Observer observer, boolean manual) {
@@ -93,22 +103,23 @@ final class UpdateAction {
         }, "linkdesk-update-check").start();
     }
 
-    private void download(Context context, Observer observer, CompanionUpdate update) {
+    private void download(Context context, Observer observer, CompanionUpdate update, boolean full) {
+        long size = (full ? update : update.delta()).size();
         Context app = context.getApplicationContext();
         begin(true);
         record(UPDATE_DOWNLOAD, REQUESTED);
-        report(observer, "正在下载并验证更新。");
+        report(observer, full ? "正在下载并验证完整安装包。" : "正在下载并验证增量更新。");
         new Thread(() -> {
             try {
-                update.download(app, new java.util.function.LongConsumer() {
+                update.download(app, full, new java.util.function.LongConsumer() {
                     private long last = -100;
 
                     @Override public void accept(long bytes) {
                         long now = SystemClock.elapsedRealtime();
-                        if (now - last < 100 && bytes != update.size()) return;
+                        if (now - last < 100 && bytes != size) return;
                         last = now;
                         handler.post(() -> {
-                            progress = (float) bytes / update.size();
+                            progress = (float) bytes / size;
                             changed();
                         });
                     }
@@ -123,7 +134,8 @@ final class UpdateAction {
                 handler.post(() -> {
                     record(UPDATE_DOWNLOAD, FAILED);
                     finish();
-                    report(observer, "下载或验证更新失败，请重试。");
+                    if (full) report(observer, "下载或验证更新失败，请重试。");
+                    else offerFull(context, observer, update, "增量更新失败。取消后可重试。");
                 });
             }
         }, "linkdesk-update-download").start();

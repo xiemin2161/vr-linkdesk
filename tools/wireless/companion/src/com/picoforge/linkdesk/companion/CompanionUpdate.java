@@ -22,6 +22,9 @@ public final class CompanionUpdate {
     public final String version;
     private final String url, digest;
     private final long size;
+    private CompanionUpdate delta;
+
+    CompanionUpdate delta() { return delta; }
 
     private CompanionUpdate(String version, String url, String digest, long size) {
         this.version = version;
@@ -54,7 +57,21 @@ public final class CompanionUpdate {
         String version = tag.substring(1);
         if (code(version) <= code(installed)) return null;
         String name = "VR-LinkDesk-PICO-arm64-" + version + ".apk";
-        String url = "https://github.com/" + REPO + "/releases/download/" + tag + "/" + name;
+        CompanionUpdate full = asset(release, version, name);
+        if (full == null) throw new NoHeadsetPackage();
+        String patch = "VR-LinkDesk-PICO-arm64-from-" + installed + "-to-" + version + "-Delta.zip";
+        try {
+            CompanionUpdate delta = asset(release, version, patch);
+            if (delta != null && delta.size < full.size) full.delta = delta;
+        } catch (IOException | org.json.JSONException invalidDelta) {
+            // The independently verified full package still requires explicit consent.
+            return full;
+        }
+        return full;
+    }
+
+    private static CompanionUpdate asset(JSONObject release, String version, String name) throws Exception {
+        String url = "https://github.com/" + REPO + "/releases/download/v" + version + "/" + name;
         JSONArray assets = release.getJSONArray("assets");
         for (int i = 0; i < assets.length(); i++) {
             JSONObject asset = assets.getJSONObject(i);
@@ -65,7 +82,7 @@ public final class CompanionUpdate {
                     || !hash.matches("sha256:[a-fA-F0-9]{64}")) throw new IOException();
             return new CompanionUpdate(version, url, hash.substring(7), size);
         }
-        throw new NoHeadsetPackage();
+        return null;
     }
 
     private static HttpsURLConnection connect(String location, boolean release, long offset) throws IOException {
@@ -153,17 +170,37 @@ public final class CompanionUpdate {
         return size;
     }
 
-    public File download(Context context, LongConsumer progress) throws Exception {
+    File download(Context context, boolean full, LongConsumer progress) throws Exception {
+        CompanionUpdate transfer = full ? this : delta;
+        if (transfer == null) throw new IOException();
         File folder = new File(context.getCacheDir(), "updates");
         Files.createDirectories(folder.toPath());
         File apk = new File(folder, "LinkDesk.apk");
         if (matches(apk)) {
             validateApk(context, apk);
-            progress.accept(size);
+            progress.accept(transfer.size);
             return apk;
         }
 
         Files.deleteIfExists(apk.toPath());
+        File partial = transfer.fetch(folder, progress);
+        File candidate = partial;
+        try {
+            if (!full) {
+                candidate = File.createTempFile("release-rebuilt-", ".apk", folder);
+                ApkDelta.apply(new File(context.getApplicationInfo().sourceDir), partial, candidate, size);
+                if (!matches(candidate)) throw new IOException();
+            }
+            validateApk(context, candidate);
+            Files.move(candidate.toPath(), apk.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            return apk;
+        } finally {
+            candidate.delete();
+            if (!full) partial.delete();
+        }
+    }
+
+    private File fetch(File folder, LongConsumer progress) throws Exception {
         File partial = new File(folder, "release-" + version + "-" + size + "-" + digest.toLowerCase(Locale.ROOT) + ".part.apk");
         File[] stale = folder.listFiles((directory, name) -> name.startsWith("release-") && name.endsWith(".apk")
                 && !name.equals(partial.getName()));
@@ -199,13 +236,11 @@ public final class CompanionUpdate {
 
         try {
             if (!matches(partial)) throw new IOException();
-            validateApk(context, partial);
         } catch (Exception invalid) {
             Files.deleteIfExists(partial.toPath());
             throw invalid;
         }
-        Files.move(partial.toPath(), apk.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-        return apk;
+        return partial;
     }
 
     private boolean matches(File file) throws Exception {

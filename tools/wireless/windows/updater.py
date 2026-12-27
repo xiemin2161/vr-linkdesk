@@ -34,6 +34,8 @@ class Update:
     size: int
     digest: str
     notes: str = ""
+    incremental: bool = False
+    full: "Update | None" = None
 
 
 def extract_release_items(body):
@@ -122,9 +124,17 @@ def select_update(release, current):
     if tuple(map(int, latest.groups())) <= tuple(map(int, installed.groups())):
         return None
     version = latest.group()
-    name = f"VR-LinkDesk-Windows-x64-{version}-Setup.exe"
-    url = f"{HOME_PAGE}/releases/download/{tag}/{name}"
     assets = release.get("assets")
+    delta = f"VR-LinkDesk-Windows-x64-from-{current}-to-{version}-Delta.exe"
+    incremental = isinstance(assets, list) and any(
+        isinstance(item, dict) and item.get("name") == delta for item in assets)
+    full = validated_asset(release, version, f"VR-LinkDesk-Windows-x64-{version}-Setup.exe")
+    return validated_asset(release, version, delta, full) if incremental else full
+
+
+def validated_asset(release, version, name, full=None):
+    assets = release.get("assets")
+    url = f"{HOME_PAGE}/releases/download/v{version}/{name}"
     matches = [asset for asset in assets if isinstance(asset, dict) and asset.get("name") == name] if isinstance(assets, list) else []
     if len(matches) != 1:
         raise UpdateError(f"新版 {version} 缺少可用的 Windows 安装包。")
@@ -138,7 +148,7 @@ def select_update(release, current):
     if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
         raise UpdateError("正式发布未提供有效的 SHA-256 校验值。")
     return Update(version, name, url, size, digest[7:].lower(),
-                  release.get("body") if isinstance(release.get("body"), str) else "")
+                  release.get("body") if isinstance(release.get("body"), str) else "", full is not None, full)
 
 
 def check_latest(current):

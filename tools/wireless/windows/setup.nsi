@@ -19,11 +19,17 @@ VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "LegalCopyright" "VR LinkDesk"
 !define MUI_ICON "${PAYLOAD}/runtime/LinkDesk.ico"
 !define MUI_UNICON "${PAYLOAD}/runtime/LinkDesk.ico"
+!ifdef DELTA
+!define MUI_WELCOMEPAGE_TITLE "更新 VR LinkDesk"
+!define MUI_WELCOMEPAGE_TEXT "将 VR LinkDesk 从 ${BASE} 更新到 ${VERSION}。请先结束正在执行的任务。"
+!insertmacro MUI_PAGE_WELCOME
+!else
 !define MUI_WELCOMEPAGE_TITLE "欢迎安装 VR LinkDesk"
 !define MUI_WELCOMEPAGE_TEXT "通过 USB 或 Wi-Fi 管理 PICO 和 Quest 头显，拖入 APK 或 ZIP 进行安装。$\r$\n$\r$\n如果旧版仍在运行，安装向导会先确认是否退出旧版并继续升级。"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_DIRECTORY
+!endif
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipUpdateFinish
 !insertmacro MUI_PAGE_FINISH
@@ -190,6 +196,37 @@ Section "VR LinkDesk（必选）"
   SectionIn RO
   InitPluginsDir
   SetOutPath "$PLUGINSDIR"
+!ifdef DELTA
+  ReadRegStr $0 HKCU "${KEY}" "DisplayVersion"
+  ReadRegStr $1 HKCU "${KEY}" "InstallLocation"
+  ${If} $0 != "${BASE}"
+  ${OrIf} $1 == ""
+  ${OrIf} $1 != $INSTDIR
+    MessageBox MB_OK|MB_ICONSTOP "此增量包仅适用于已安装的 ${BASE} 版本。请下载匹配的增量包或完整安装包。" /SD IDOK
+    SetErrorLevel 2
+    Abort
+  ${EndIf}
+  Call RequireClosedApp
+  ClearErrors
+  File /oname=apply.exe "${APPLY}"
+  SetOutPath "$PLUGINSDIR\files"
+  File /r "${DELTA}/*"
+  WriteUninstaller "$PLUGINSDIR\files\Uninstall.exe"
+  IfErrors delta_failed
+  ExecWait '"$PLUGINSDIR\apply.exe" "$INSTDIR" "$PLUGINSDIR\files"' $0
+  IfErrors delta_failed
+  ${If} $0 == 1
+    MessageBox MB_OK|MB_ICONSTOP "当前安装文件与 ${BASE} 不匹配，请下载完整安装包。" /SD IDOK
+    SetErrorLevel 2
+    Abort
+  ${ElseIf} $0 != 0
+delta_failed:
+    MessageBox MB_OK|MB_ICONSTOP "增量更新未完成，请关闭相关程序，检查磁盘空间后重试或使用完整安装包修复。" /SD IDOK
+    SetErrorLevel 2
+    Abort
+  ${EndIf}
+  WriteRegStr HKCU "${KEY}" "DisplayVersion" "${VERSION}"
+!else
   Call RequireClosedApp
   ClearErrors
   File "${PAYLOAD}/runtime/adb.exe"
@@ -238,10 +275,13 @@ install_failed:
   SetErrorLevel 2
   Abort
 install_done:
+!endif
 SectionEnd
+!ifndef DELTA
 Section "创建桌面快捷方式"
   !insertmacro AppShortcut "$DESKTOP\VR LinkDesk.lnk"
 SectionEnd
+!endif
 Section "Uninstall"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "PicoForge.VRLinkDesk"
   Delete "$SMPROGRAMS\VR LinkDesk.lnk"

@@ -36,6 +36,7 @@ class SpatialActivity : SpatialLaunchActivity() {
         when {
             panel.confirming -> panel.cancelConfirmation()
             panel.confirmClose -> panel.finishClose(false)
+            panel.fullUpdatePrompt != null -> panel.finishFullUpdate(false)
             panel.migrationOpen -> panel.closeMigration()
             panel.editing != null -> panel.cancelName()
             panel.helpOpen -> panel.closeHelp()
@@ -260,7 +261,20 @@ class SpatialApplication : Application() {
     internal var updateState by mutableStateOf(UpdateState(false, false, false, 0L, -1f, "检查更新"))
         private set
 
+    internal var fullUpdatePrompt by mutableStateOf<Pair<String, Runnable>?>(null)
+        private set
+
+    internal fun finishFullUpdate(approved: Boolean) {
+        val prompt = fullUpdatePrompt
+        fullUpdatePrompt = null
+        if (approved) prompt?.second?.run()
+    }
+
     private val updateObserver = object : UpdateAction.Observer {
+        override fun confirmFull(message: String, confirm: Runnable) {
+            fullUpdatePrompt = message to confirm
+        }
+
         override fun changed() {
             updateState = UpdateState(update.available(), update.busy(), update.downloading(),
                 update.startedAt(), update.progress(), update.description())
@@ -278,7 +292,10 @@ class SpatialApplication : Application() {
         update.check(this, updateObserver, false)
     }
 
-    internal fun detachUpdate() = update.detach(updateObserver)
+    internal fun detachUpdate() {
+        fullUpdatePrompt = null
+        update.detach(updateObserver)
+    }
 
     internal fun updateClicked() = update.click(this, updateObserver)
 

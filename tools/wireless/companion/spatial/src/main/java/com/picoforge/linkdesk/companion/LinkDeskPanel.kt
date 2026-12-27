@@ -103,7 +103,8 @@ internal fun LinkDeskPanel(
         LaunchedEffect(flow.ready, confirmation) {
             if (!flow.ready || confirmation != null) app.finishClose(false)
         }
-        val blocked = confirmClose || confirmation != null || app.helpOpen
+        val fullUpdate = app.fullUpdatePrompt
+        val blocked = confirmClose || confirmation != null || app.helpOpen || fullUpdate != null
         CompositionLocalProvider(LocalBlocked provides blocked) {
             Box(Modifier.fillMaxSize().then(if (blocked) Modifier.clearAndSetSemantics {} else Modifier)) {
                 if (app.migrationOpen) PairingSelection(app)
@@ -216,6 +217,17 @@ internal fun LinkDeskPanel(
                             if (app.state.flow.ready) toggleWireless()
                         }
                     }
+                }
+            }
+        } else if (fullUpdate != null) PanelDialog(220) {
+            Column(Modifier.fillMaxSize().padding(22.dp)) {
+                Section("下载完整安装包？", R.drawable.line_folder, compact = true)
+                Spacer(Modifier.height(12.dp))
+                Rule()
+                Label(fullUpdate.first, 15, modifier = Modifier.weight(1f).padding(top = 12.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Box(Modifier.weight(1f)) { ActionButton("取消") { app.finishFullUpdate(false) } }
+                    Box(Modifier.weight(1f)) { ActionButton("下载完整包") { app.finishFullUpdate(true) } }
                 }
             }
         } else if (app.helpOpen) PanelDialog(306) { AssistantGuide(app, app::closeHelp) }

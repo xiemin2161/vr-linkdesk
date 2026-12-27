@@ -54,6 +54,7 @@ $ErrorActionPreference = 'Stop'
 $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $servers = @{}
 foreach ($process in (Get-CimInstance Win32_Process -Filter "Name='adb.exe'")) {
+    if ([string]$process.CommandLine -like "*linkdesk-network-only-*") { continue }
     $match = [regex]::Match([string]$process.CommandLine, '(?:^|\s)"?-L"?\s+"?tcp:(?:127\.0\.0\.1:|localhost:)?([0-9]{1,5})"?(?:\s|$)')
     if (-not $match.Success) {
         $match = [regex]::Match([string]$process.CommandLine, '(?:^|\s)"?-P"?\s+"?([0-9]{1,5})"?\s+nodaemon\s+server(?:\s|$)')
@@ -1332,7 +1333,7 @@ def paired_tls_transport(token, server, endpoint, *, disconnect_mismatch=False):
                     try:
                         model = verify_auto_peer(token, server, endpoint, connecting=True)
                     except IdentityUnavailable as exc:
-                        _observe("WIFI", "加密传输在线，头显身份暂未返回")
+                        _observe("WIFI", "加密传输在线；头显身份暂未返回")
                         if delay < 1.5:
                             continue
                         raise PairedTLSError("WIFI_PRIVATE_QUERY_FAILED", str(exc), "请保持头显唤醒并检查网络。") from exc
@@ -1349,11 +1350,14 @@ def paired_tls_transport(token, server, endpoint, *, disconnect_mismatch=False):
                                          "请确认当前头显及无线调试状态。")
                 if state == "unauthorized" or "authenticate" in result or "unauthorized" in result:
                     break
+            if windows and ("failed" in result or "cannot" in result or "10060" in result):
+                _observe("WIFI", "调试服务连接失败；停止重复请求同一服务")
+                break
             if (attempt or state != "offline" or "authenticate" in result
                     or "unauthorized" in result):
                 break
             # A stale ADB transport can survive a successful connect command.
-            _observe("WIFI", "加密传输仍离线，重新建立目标端点连接")
+            _observe("WIFI", "加密传输仍离线；重新建立目标端点连接")
             via(server, "disconnect", endpoint)
     except (OSError, subprocess.SubprocessError) as error:
         raise PairedTLSError("WIFI_PRIVATE_QUERY_FAILED", "本机专用无线调试服务未返回连接结果。",
@@ -1362,9 +1366,9 @@ def paired_tls_transport(token, server, endpoint, *, disconnect_mismatch=False):
         raise PairedTLSError("WIFI_TLS_UNAUTHORIZED", "头显未确认本机的无线调试授权。",
                              "请在当前头显检查授权提示，再点击连接。")
     if state == "offline":
-        raise PairedTLSError("WIFI_TLS_OFFLINE", "无线调试服务可达，但头显调试传输仍离线。",
+        raise PairedTLSError("WIFI_TLS_OFFLINE", "头显无线调试传输仍离线。",
                              "请唤醒头显，确认无线调试已开启后重试。")
-    raise PairedTLSError("WIFI_TLS_HANDSHAKE_FAILED", "无线调试服务可达，但未完成调试握手。",
+    raise PairedTLSError("WIFI_TLS_HANDSHAKE_FAILED", "头显无线调试握手未完成。",
                          "请在头显检查无线调试状态后重试。")
 
 
@@ -2277,6 +2281,24 @@ def system_wireless_route(token, device, server, host, routes, remembered, *, co
     return discover_system_route(token, device, server, host, routes, remembered, wait=requested)
 
 
+def refreshed_windows_route(token, routes, endpoint):
+    """ADB may publish a verified TLS alias while the numeric connect is pending."""
+    for candidate in routes:
+        for row in server_devices(candidate if candidate is not None else 5037) or ():
+            if row[1] != "device":
+                continue
+            transport = row[0]
+            instance, service, suffix = mdns_name(transport).partition("." + TLS_SERVICE)
+            named = service and not suffix and matching_instance(instance, token)
+            if not named and transport != endpoint:
+                continue
+            model = verify_auto_peer(token, candidate, transport)
+            if model:
+                _observe("WIFI", "已重新发现并核验在线加密传输")
+                return candidate, transport, transport, model, TLS_SERVICE
+    return None
+
+
 def discover_system_route(token, device, server, host, routes, remembered, *, wait=True):
     """Observe an already enabled headset. Never write settings or assume port 5555."""
     events.step("发现无线调试服务", "running", "WIFI_SERVICE_DISCOVERY", "正在查询头显的无线调试服务。")
@@ -2312,18 +2334,40 @@ def discover_system_route(token, device, server, host, routes, remembered, *, wa
             live = auto_route(token, routes, False, endpoint, tls_only=True)
             if live:
                 return live[0], live[1], endpoint, live[3], TLS_SERVICE
+        candidates = dict.fromkeys((server, *routes))
+        if windows:
+            import tls_endpoint
+            try:
+                endpoint = tls_endpoint.resolve(sys.modules[__name__], token, device, server, endpoint, routes)
+            except PairedTLSError as error:
+                if error.code in ("WIFI_TLS_TCP_TIMEOUT", "WIFI_TLS_REFUSED", "WIFI_TLS_UNREACHABLE",
+                                  "WIFI_TLS_TCP_BLOCKED", "WIFI_TLS_TCP_FAILED"):
+                    live = refreshed_windows_route(token, candidates, endpoint)
+                    if live:
+                        return live
+                raise
         route_failure = None
-        for candidate in dict.fromkeys((server, *routes)):
+        for candidate in candidates:
             try:
                 model = paired_tls_transport(token, candidate, endpoint, disconnect_mismatch=True)
             except PairedTLSError as error:
-                if error.code not in ("WIFI_TLS_OFFLINE", "WIFI_TLS_HANDSHAKE_FAILED"):
+                if error.code not in ("WIFI_TLS_OFFLINE", "WIFI_TLS_HANDSHAKE_FAILED") and not (
+                        windows and error.code in ("WIFI_TLS_REFUSED", "WIFI_PRIVATE_QUERY_FAILED")):
                     raise
                 route_failure = error
+                if windows:
+                    live = refreshed_windows_route(token, candidates, endpoint)
+                    if live:
+                        return live
                 continue
             if model:
                 return candidate, endpoint, endpoint, model, TLS_SERVICE
-        if sys.platform == "darwin" and route_failure is None:
+        if windows:
+            import win_tls
+            recovered = win_tls.recover(sys.modules[__name__], token, endpoint, candidates)
+            if recovered:
+                return recovered
+        elif sys.platform == "darwin" and route_failure is None:
             recovered = recover_paired_tls(token, endpoint, routes)
             if recovered:
                 return recovered
@@ -3242,7 +3286,7 @@ def _run(mode, ip=None, *, wifi_target=False, authenticated_peer=None, expected_
     if online and automatic.get("waitingTask") and mode in ("status", "connect", "on"):
         finish_pending_reconnect(known)
     if automatic_route and mode in ("connect", "on"):
-        commit_verified_connection(known, records, live_ip or host, model, endpoint, server=wifi_server)
+        commit_verified_connection(known, records, host or live_ip, model, endpoint, server=wifi_server)
         return "无线连接已验证，可以拔下 USB 线。"
     if mode == "target":
         if revoked and (wifi_only or not device):
@@ -3434,7 +3478,7 @@ def _run(mode, ip=None, *, wifi_target=False, authenticated_peer=None, expected_
                     raise RuntimeError("电脑无法连接到头显，请确认两台设备处于同一 Wi-Fi，且网络允许设备互连。")
                 raise RuntimeError(detail)
         target = endpoint
-    commit_verified_connection(known, records, live_ip or host, model, endpoint, server=wifi_server)
+    commit_verified_connection(known, records, host or live_ip, model, endpoint, server=wifi_server)
     return "无线连接已验证，可以拔下 USB 线。"
 
 

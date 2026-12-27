@@ -852,6 +852,12 @@ private struct LinkDeskUpdate {
     let size: Int64
     let digest: String
     var notes: String? = nil
+    var fullPackage: (url:URL, size:Int64, digest:String)?
+    var isDelta: Bool { fullPackage != nil }
+    var fullUpdate: Self {
+        guard let fullPackage else { return self }
+        return Self(version:version,url:fullPackage.url,size:fullPackage.size,digest:fullPackage.digest,notes:notes)
+    }
 
     static func versionParts(_ value:String) -> [Int]? {
         guard value.range(of:"\\A[0-9]+\\.[0-9]+\\.[0-9]+\\z",options:.regularExpression) != nil else { return nil }
@@ -898,7 +904,18 @@ private struct LinkDeskUpdate {
               digest.range(of:"\\Asha256:[0-9a-fA-F]{64}\\z",options:.regularExpression) != nil else {
             throw UpdateError("新版缺少可核验的 macOS 安装包或 SHA-256 校验值。")
         }
-        return Self(version:version,url:url,size:asset.size,digest:String(digest.dropFirst(7)).lowercased(),notes:displayNotes(release.body))
+        let full = Self(version:version,url:url,size:asset.size,digest:String(digest.dropFirst(7)).lowercased(),notes:displayNotes(release.body))
+        guard !converter else { return full }
+        let deltaName = "VR-LinkDesk-macOS-arm64-from-\(current)-to-\(version)-Delta.zip"
+        let deltaURL = repository.appendingPathComponent("releases/download/\(release.tag_name)/\(deltaName)")
+        let deltas = release.assets.filter { $0.name == deltaName }
+        guard deltas.count == 1, let delta = deltas.first, delta.state == "uploaded",
+              delta.browser_download_url == deltaURL, delta.size > 0, delta.size < asset.size,
+              let sha = delta.digest, sha.range(of:"\\Asha256:[0-9a-fA-F]{64}\\z",options:.regularExpression) != nil else {
+            return full
+        }
+        return Self(version:version,url:deltaURL,size:delta.size,digest:String(sha.dropFirst(7)).lowercased(),
+                    notes:full.notes,fullPackage:(full.url,full.size,full.digest))
     }
 
     static func latest(current:String, converter:Bool = false) async throws -> Self? {
@@ -1064,7 +1081,27 @@ private struct LinkDeskUpdate {
         throw UpdateError("下载中断，已保留进度。请再次点击更新。")
     }
 
-    func install(progress:@escaping @Sendable (Int64,Int64?) -> Void = { _,_ in }, authorizeHandoff:@escaping @Sendable () async throws -> Void) async throws -> ManualInstall? {
+    private func reconstruct(_ patch:URL, app:URL) throws {
+        guard let resources = Bundle.main.resourceURL,
+              let current = Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String,
+              url.lastPathComponent == "VR-LinkDesk-macOS-arm64-from-\(current)-to-\(version)-Delta.zip" else {
+            throw UpdateError("增量包与当前版本不匹配。")
+        }
+        let process = Process()
+        process.executableURL = resources.appendingPathComponent("bin/python3.12")
+        process.arguments = ["-I","-B","-S",resources.appendingPathComponent("mac_delta.py").path,
+                             "apply",Bundle.main.bundleURL.path,patch.path,version,app.path]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            throw UpdateError("无法重建新版应用，请检查当前应用完整性和可用空间。")
+        }
+    }
+
+    func install(localPatch:URL? = nil, progress:@escaping @Sendable (Int64,Int64?) -> Void = { _,_ in }, authorizeHandoff:@escaping @Sendable () async throws -> Void) async throws -> ManualInstall? {
         let files = FileManager.default
         let directory = files.temporaryDirectory.appendingPathComponent("vr-linkdesk-\(UUID().uuidString)",isDirectory:true)
         try files.createDirectory(at:directory,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
@@ -1078,10 +1115,26 @@ private struct LinkDeskUpdate {
         }
         let cache = try files.url(for:.applicationSupportDirectory,in:.userDomainMask,appropriateFor:nil,create:true)
             .appendingPathComponent("VR LinkDesk/Updates",isDirectory:true)
-        try await download(in:cache,progress:progress)
-        let partial = cache.appendingPathComponent(version + "-" + digest + ".part")
-        try files.copyItem(at:partial,to:image)
+        if let localPatch {
+            let values = try localPatch.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey])
+            guard isDelta, values.isRegularFile == true, values.isSymbolicLink != true,
+                  Int64(values.fileSize ?? -1) == size else { throw UpdateError("请选择匹配的增量包。") }
+            try files.copyItem(at:localPatch,to:image)
+        } else {
+            try await download(in:cache,progress:progress)
+            let partial = cache.appendingPathComponent(version + "-" + digest + ".part")
+            try files.copyItem(at:partial,to:image)
+        }
         try validateImage(image)
+        if isDelta {
+            let app = directory.appendingPathComponent(Self.appName,isDirectory:true)
+            defer { try? files.removeItem(at:app) }
+            try reconstruct(image,app:app)
+            try verifyApp(app)
+            try await authorizeHandoff()
+            try replaceApp(from:app,in:Self.installDirectory)
+            return nil
+        }
         var disk: String?
         defer {
             if let disk { try? Self.diskImage(["detach",disk,"-quiet"],timeout:8) }
@@ -1311,6 +1364,11 @@ final class Model: ObservableObject {
     @Published private(set) var installingUpdate = false
     @Published private(set) var updateProgress: Double?
     private var updateProgressID: UUID?
+    @Published var confirmFullUpdate = false
+    var deltaAvailable: Bool { availableUpdate?.isDelta == true }
+    var fullUpdateSize: String {
+        ByteCountFormatter.string(fromByteCount:availableUpdate?.fullUpdate.size ?? 0, countStyle:.file)
+    }
     @Published private(set) var updateVersion: String?
     @Published private(set) var updateNotes: String?
     @Published private(set) var installedUpdateVersion: String?
@@ -1795,8 +1853,10 @@ final class Model: ObservableObject {
         }
     }
 
-    @MainActor func installUpdate(direct:DirectSession) {
-        guard !checkingUpdate, let update = availableUpdate else { return }
+    @MainActor func installUpdate(direct:DirectSession, full:Bool = false, localPatch:URL? = nil) {
+        guard !checkingUpdate, let candidate = availableUpdate else { return }
+        guard candidate.isDelta || full else { confirmFullUpdate = true; return }
+        let update = full ? candidate.fullUpdate : candidate
         if let reason = direct.pending != nil ? "头显助手操作尚未结束。" : updateBlockReason() {
             let record = beginRecordedTask("更新与设置","更新应用")
             recordTaskStep(record,stage:"准备更新",state:"failed",code:"UPDATE_BLOCKED",message:reason,action:"请等待当前操作结束后重试。",terminal:true)
@@ -1819,7 +1879,7 @@ final class Model: ObservableObject {
             defer { installingUpdate = false; updateProgress = nil; updateProgressID = nil }
             do {
                 let manual = try await Task.detached(priority:.utility) {
-                    try await update.install(progress: { received,total in
+                    try await update.install(localPatch:localPatch,progress: { received,total in
                         DispatchQueue.main.async { reportProgress(received,total) }
                     }, authorizeHandoff: {
                         guard try await direct.beginUpdateHandoff() else {
@@ -1869,6 +1929,7 @@ final class Model: ObservableObject {
                 }
                 recordTaskStep(record,stage:error is UpdateHandoffBlocked ? "准备交接" : "下载并安装",state:"failed",code:error is UpdateHandoffBlocked ? "UPDATE_HANDOFF_BLOCKED" : "UPDATE_INSTALL_FAILED",message:reason,action:"请根据提示重试。",terminal:true)
                 toast(reason,error:true)
+                if update.isDelta && !(error is UpdateHandoffBlocked) { confirmFullUpdate = true }
             }
         }
     }
@@ -5216,6 +5277,28 @@ private struct Dashboard: View {
                 }
                 .accessibilityValue(model.installingUpdate ? model.updateProgress.map { "下载进度 \(Int($0 * 100))%" } ?? "正在下载或验证" : "")
                 .disabled(model.checkingUpdate || model.installingUpdate || model.installedUpdateVersion != nil)
+                .contextMenu {
+                    if model.deltaAvailable {
+                        Button("选择已下载的增量包") {
+                            let panel = NSOpenPanel()
+                            panel.allowedContentTypes = [.zip]
+                            panel.allowsMultipleSelection = false
+                            if panel.runModal() == .OK, let patch = panel.url {
+                                model.installUpdate(direct:direct,localPatch:patch)
+                            }
+                        }
+                    }
+                    if model.updateVersion != nil {
+                        Button("下载完整安装包") { model.confirmFullUpdate = true }
+                    }
+                }
+                .alert("下载完整安装包？",isPresented:$model.confirmFullUpdate) {
+                    Button("取消",role:.cancel) {}
+                    Button("下载完整安装包") { model.installUpdate(direct:direct,full:true) }
+                } message: {
+                    Text(model.deltaAvailable ? "完整安装包大小为 \(model.fullUpdateSize)。" :
+                         "没有匹配当前版本的可用增量包。完整安装包大小为 \(model.fullUpdateSize)。")
+                }
             }
         }
     }

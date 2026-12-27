@@ -55,6 +55,7 @@ mkdir -p "$resources/bin" "$resources/lib/python3.12/lib-dynload"
 cp "$python_root/lib/python3.12/LICENSE.txt" "$resources/lib/python3.12/lib-dynload/"
 cp "$sdk/adb" "$python_root/bin/python3.12" "$resources/bin/"
 cp "$sdk/NOTICE.txt" "$python_root/lib/python3.12/LICENSE.txt" tools/deploy/{wireless,device_flow_model,direct_session,direct_link,desk,clipboard_image,cleanup,device_files,packages,openxr_port,task_events}.py "$resources/"
+cp tools/wireless/mac_delta.py "$resources/"
 (cd "$python_root/lib/python3.12" && /usr/bin/zip -q -r "$resources/lib/python312.zip" . -i '*.py' -x 'site-packages/*' 'test/*' 'ensurepip/*' 'idlelib/*' 'tkinter/*')
 FORGE_ROOT="$stage" "$resources/bin/python3.12" -I -S "$resources/wireless.py" --help >/dev/null
 "$resources/bin/adb" version >/dev/null

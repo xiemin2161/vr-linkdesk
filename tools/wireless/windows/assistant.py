@@ -7888,7 +7888,7 @@ class Assistant(wx.Frame):
         task = events.Task("更新与设置", "更新客户端")
         task.emit(stage, "failed", "UPDATE_BLOCKED", reason + "。", "完成当前操作后重试。", terminal=True)
 
-    def install_update(self, event):
+    def install_update(self, event, *, full_after_failure=False):
         available = self.available_update
         if self.updating or self.update_waiting or self.checking_update or not available:
             return
@@ -7907,13 +7907,26 @@ class Assistant(wx.Frame):
             self.check_update_button.Disable()
             self.toast("正在等待设备状态检查完成，然后开始更新。", info=True)
             return
+        if not available.incremental or full_after_failure:
+            selected = available.full if full_after_failure else available
+            reason = "增量更新失败" if full_after_failure else "当前版本没有匹配的增量包"
+            message = (f"{reason}。要下载 v{selected.version} 的完整安装包"
+                       f"（{selected.size / 1048576:.1f} MB）吗？")
+            with wx.MessageDialog(self, message, "下载完整安装包", wx.YES_NO | wx.NO_DEFAULT) as dialog:
+                dialog.SetYesNoLabels("下载完整包", "取消")
+                if dialog.ShowModal() != wx.ID_YES:
+                    return
+            if self.closing or self.pending or self.update_blocking_reason() or available != self.available_update:
+                self.toast("当前状态已变化，请重新点击更新。", True)
+                return
+            available = selected
         self.updating = True
         self.update_progress = (0, None)
         self.update_animation_start = monotonic()
         self.check_update_button.SetName("正在下载并校验安装包")
         self.check_update_button.Disable()
         self.spin_timer.Start(29)
-        self.toast("正在下载并校验安装包…", info=True)
+        self.toast("正在下载并校验增量包…" if available.incremental else "正在下载并校验完整包…", info=True)
 
         def report(received, total):
             # The timer reads one complete sample without scheduling a UI event for each chunk.
@@ -7927,6 +7940,8 @@ class Assistant(wx.Frame):
             self.check_update_button.Enable()
             if error:
                 self.toast(error, True)
+                if getattr(available, "full", None) and available == self.available_update:
+                    self.install_update(None, full_after_failure=True)
                 return
             reason = self.update_blocking_reason()
             if reason or self.pending:

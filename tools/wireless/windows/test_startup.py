@@ -1979,12 +1979,51 @@ class DesktopLayoutTests(unittest.TestCase):
         window.begin_content_loading.assert_not_called()
         self.assertIsNone(window.pending)
 
+    def test_delta_failure_never_downloads_full_without_consent(self):
+        methods = self.methods("Assistant", {"install_update"})
+        wx = MagicMock(YES_NO=1, NO_DEFAULT=2, ID_YES=3)
+        methods.update(monotonic=lambda: 1, updater=Mock(), wx=wx)
+        full = SimpleNamespace(version="0.102.0", incremental=False, size=1048576)
+        delta = SimpleNamespace(version=full.version, incremental=True, full=full)
+        window = Mock(closing=False, updating=False, update_waiting=False, checking_update=False,
+                      available_update=delta, pending=None, update_blocking_reason=Mock(return_value=""))
+        window.install_update.side_effect = lambda event, **kw: methods["install_update"](window, event, **kw)
+        dialog = wx.MessageDialog.return_value.__enter__.return_value
+        for response in (0, wx.ID_YES):
+            window.submit.reset_mock()
+            methods["install_update"](window, None)
+            window.submit.call_args.args[0]()
+            self.assertIs(methods["updater"].download.call_args.args[0], delta)
+            dialog.ShowModal.return_value = response
+            window.submit.call_args.args[1](None, "增量包校验失败")
+            if response == wx.ID_YES:
+                self.assertEqual(window.submit.call_count, 2)
+                window.submit.call_args.args[0]()
+                self.assertIs(methods["updater"].download.call_args.args[0], full)
+            else:
+                window.submit.assert_called_once()
+
+    def test_full_installer_requires_explicit_consent(self):
+        methods = self.methods("Assistant", {"install_update"})
+        wx = MagicMock(YES_NO=1, NO_DEFAULT=2, ID_YES=3)
+        methods.update(monotonic=lambda: 1, updater=Mock(), wx=wx)
+        window = Mock(closing=False, updating=False, update_waiting=False, checking_update=False,
+                      available_update=SimpleNamespace(version="0.102.0", incremental=False, size=1048576),
+                      pending=None, update_blocking_reason=Mock(return_value=""))
+        dialog = wx.MessageDialog.return_value.__enter__.return_value
+        dialog.ShowModal.return_value = 0
+        methods["install_update"](window, None)
+        window.submit.assert_not_called()
+        dialog.ShowModal.return_value = wx.ID_YES
+        methods["install_update"](window, None)
+        window.submit.assert_called_once()
+
     def test_install_update_progress_and_failure_stay_on_arrow_button(self):
         methods = self.methods("Assistant", {"install_update", "spin_update"})
         bitmap = Mock()
         updater = Mock()
         methods.update(monotonic=lambda:1.5, updater=updater, update_progress_bitmap=bitmap)
-        update = SimpleNamespace(version="0.77.0")
+        update = SimpleNamespace(version="0.77.0", incremental=True)
         window = Mock(closing=False, updating=False, update_waiting=False, checking_update=False, available_update=update,
                       pending=None, update_blocking_reason=Mock(return_value=""), FromDIP=lambda n:n)
         start, draw = methods["install_update"], methods["spin_update"]
@@ -2019,7 +2058,7 @@ class DesktopLayoutTests(unittest.TestCase):
             with self.subTest(blocker=blocker):
                 updater.reset_mock()
                 window = Mock(closing=False, updating=False, update_waiting=False, checking_update=False,
-                              available_update=SimpleNamespace(version="1.0.0"), pending=None,
+                              available_update=SimpleNamespace(version="1.0.0", incremental=True), pending=None,
                               update_blocking_reason=Mock(side_effect=["", blocker]))
                 methods["install_update"](window, None)
                 methods["install_update"](window, None)
@@ -2045,7 +2084,7 @@ class DesktopLayoutTests(unittest.TestCase):
                 updater.reset_mock()
                 updater.launch.side_effect = OSError("not available")
                 window = Mock(closing=False, updating=False, update_waiting=False, checking_update=False,
-                              available_update=SimpleNamespace(version="1.0.0"), pending=None,
+                              available_update=SimpleNamespace(version="1.0.0", incremental=True), pending=None,
                               update_blocking_reason=Mock(return_value=""))
                 window.direct_session.request.return_value = {"ok": True, "data": claim}
                 methods["install_update"](window, None)
@@ -2087,7 +2126,7 @@ class DesktopLayoutTests(unittest.TestCase):
         methods = self.methods("Assistant", {"install_update"})
         methods.update(monotonic=lambda: 1, events=Mock(), updater=Mock())
         window = Mock(closing=False, updating=False, update_waiting=False, checking_update=False,
-                      available_update=SimpleNamespace(version="1.0.0"), pending=Future(),
+                      available_update=SimpleNamespace(version="1.0.0", incremental=True), pending=Future(),
                       pending_quiet_status=True, quiet_status_action=None,
                       update_blocking_reason=Mock(return_value=""))
         window.install_update.side_effect = lambda event: methods["install_update"](window, event)
@@ -2108,7 +2147,7 @@ class DesktopLayoutTests(unittest.TestCase):
         methods = self.methods("Assistant", {"update_blocking_reason", "log_update_blocked", "install_update"})
         methods.update(events=task_events, monotonic=lambda: 1, updater=Mock())
         window = Mock(closing=False, updating=False, update_waiting=False, checking_update=False,
-                      available_update=SimpleNamespace(version="1.0.0"), pending=None, queue=[], active=None,
+                      available_update=SimpleNamespace(version="1.0.0", incremental=True), pending=None, queue=[], active=None,
                       cleanup=SimpleNamespace(busy=False), file_drag=False, file_picker_open=False,
                       file_thumb_pending=True, file_preview=None, recording_session=None, live_capture=None,
                       direct_busy=False, test_awake_future=None)

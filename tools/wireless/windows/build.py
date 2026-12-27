@@ -145,7 +145,7 @@ with zipfile.ZipFile(stage, "w", zipfile.ZIP_DEFLATED) as out:
     out.write(src/"updater.py", "runtime/updater.py")
     out.writestr("runtime/CURRENT_RELEASE.txt", current_release.encode("utf-8"))
     out.write(root / "LICENSE", "runtime/zxing_cpp-2.3.0.dist-info/LICENSE")
-    for f in [root/"VERSION", src/"assistant.py", src/"device_flow.py", src/"start.py", root/"tools/deploy/wireless.py", root/"tools/deploy/device_flow_model.py", root/"tools/deploy/direct_session.py", root/"tools/deploy/direct_link.py", root/"tools/deploy/desk.py", root/"tools/deploy/clipboard_image.py", root/"tools/deploy/device_files.py", root/"tools/deploy/cleanup.py", root/"tools/deploy/packages.py", root/"tools/deploy/openxr_port.py", root/"tools/deploy/task_events.py", work/"catalog/linkdesk.jar", work/"catalog/android-notice.txt"]:
+    for f in [root/"VERSION", src/"assistant.py", src/"device_flow.py", src/"start.py", root/"tools/deploy/wireless.py", root/"tools/deploy/win_tls.py", root/"tools/deploy/tls_endpoint.py", root/"tools/deploy/device_flow_model.py", root/"tools/deploy/direct_session.py", root/"tools/deploy/direct_link.py", root/"tools/deploy/desk.py", root/"tools/deploy/clipboard_image.py", root/"tools/deploy/device_files.py", root/"tools/deploy/cleanup.py", root/"tools/deploy/packages.py", root/"tools/deploy/openxr_port.py", root/"tools/deploy/task_events.py", work/"catalog/linkdesk.jar", work/"catalog/android-notice.txt"]:
         out.write(f, "runtime/" + f.name)
     out.write(src.parent/"images/glyphs.json", "runtime/images/glyphs.json")
     for f in (src.parent/"images").glob("*.svg"):

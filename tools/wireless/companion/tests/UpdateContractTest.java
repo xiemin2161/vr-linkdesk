@@ -13,6 +13,18 @@ public final class UpdateContractTest {
         JSONObject release = new JSONObject().put("tag_name", "v0.50.0").put("draft", false)
                 .put("prerelease", false).put("assets", new JSONArray().put(asset));
         assert CompanionUpdate.select(release, "0.49.9").version.equals("0.50.0");
+        assert CompanionUpdate.select(release, "0.49.9").delta() == null;
+        String deltaName = "VR-LinkDesk-PICO-arm64-from-0.49.9-to-0.50.0-Delta.zip";
+        JSONObject delta = new JSONObject().put("name", deltaName).put("size", 12)
+                .put("digest", "sha256:" + "b".repeat(64))
+                .put("browser_download_url", "https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.50.0/" + deltaName);
+        release.getJSONArray("assets").put(delta);
+        assert CompanionUpdate.select(release, "0.49.9").delta().size() == 12;
+        assert CompanionUpdate.select(release, "0.49.8").delta() == null;
+        delta.put("size", -1);
+        assert CompanionUpdate.select(release, "0.49.9").delta() == null;
+        delta.put("size", 43);
+        assert CompanionUpdate.select(release, "0.49.9").delta() == null;
         assert CompanionUpdate.select(release, "0.50.0") == null;
         assert CompanionUpdate.select(release, "1.0.0") == null;
         assert CompanionUpdate.select(release.put("prerelease", true), "0.49.0") == null;

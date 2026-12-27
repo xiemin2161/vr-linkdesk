@@ -35,6 +35,24 @@ class UpdateTests(unittest.TestCase):
             with self.subTest(tag=tag), self.assertRaises(updater.UpdateError):
                 updater.select_update(release(tag), "0.22.0")
 
+    def test_delta_is_exact_for_both_versions_and_never_downgrades_invalid_metadata(self):
+        payload = release("v0.102.0")
+        name = "VR-LinkDesk-Windows-x64-from-0.101.3-to-0.102.0-Delta.exe"
+        delta = dict(payload["assets"][0], name=name,
+                     browser_download_url=f"{updater.HOME_PAGE}/releases/download/v0.102.0/{name}")
+        payload["assets"].append(delta)
+        selected = updater.select_update(payload, "0.101.3")
+        self.assertTrue(selected.incremental)
+        self.assertEqual(selected.name, name)
+        self.assertFalse(updater.select_update(payload, "0.101.2").incremental)
+        for field in ("size", "digest", "browser_download_url", "state"):
+            with self.subTest(field=field), self.assertRaises(updater.UpdateError):
+                updater.select_update(dict(payload, assets=[*payload["assets"][:1], dict(delta, **{field: None})]),
+                                      "0.101.3")
+        payload["assets"].append(delta)
+        with self.assertRaises(updater.UpdateError):
+            updater.select_update(payload, "0.101.3")
+
     def test_release_notes_newer_current_and_missing(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "CURRENT_RELEASE.txt"
