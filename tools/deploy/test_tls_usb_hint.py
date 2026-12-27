@@ -54,6 +54,61 @@ class CompanionPortTests(TestCase):
         self.adb.assert_called_once_with(SERVER, "connect", ENDPOINT)
         self.identity.assert_any_call(ENDPOINT, SERVER)
 
+    def test_offline_transport_recovers_within_the_same_click(self):
+        with patch.object(w, "peers", side_effect=[
+                [], *([[ENDPOINT, "offline"]] for _ in range(3)), [[ENDPOINT, "device"]]]):
+            self.assertEqual(self.discover()[1], ENDPOINT)
+        self.adb.assert_called_once_with(SERVER, "connect", ENDPOINT)
+        self.identity.assert_any_call(ENDPOINT, SERVER)
+
+    def test_persistent_offline_transport_is_replaced_only_once(self):
+        other = ["other-device", "device"]
+        with patch.object(w, "peers", side_effect=[
+                [other], *([[ENDPOINT, "offline"], other] for _ in range(5)),
+                [[ENDPOINT, "device"], other]]):
+            self.assertEqual(self.discover()[1], ENDPOINT)
+        self.assertEqual(self.adb.call_args_list, [
+            call(SERVER, "connect", ENDPOINT), call(SERVER, "disconnect", ENDPOINT),
+            call(SERVER, "connect", ENDPOINT)])
+        self.identity.assert_any_call(ENDPOINT, SERVER)
+
+    def test_offline_remains_a_failure_after_bounded_reconnect(self):
+        with patch.object(w, "peers", return_value=[[ENDPOINT, "offline"]]):
+            with self.assertRaises(w.PairedTLSError) as failure:
+                self.discover()
+        self.assertEqual(failure.exception.code, "WIFI_TLS_OFFLINE")
+        self.assertEqual(self.adb.call_args_list, [
+            call(SERVER, "connect", ENDPOINT), call(SERVER, "disconnect", ENDPOINT),
+            call(SERVER, "connect", ENDPOINT)])
+
+    def test_diagnostics_report_recovery_without_endpoint_or_serial(self):
+        marker = w._observations.set({})
+        self.addCleanup(w._observations.reset, marker)
+        with patch.object(w, "peers", side_effect=[
+                [], *([[ENDPOINT, "offline"]] for _ in range(5)), [[ENDPOINT, "device"]]]):
+            self.assertEqual(self.discover()[1], ENDPOINT)
+        facts = w._observations.get()["WIFI"]
+        self.assertIn("加密连接尝试 1：传输离线", facts)
+        self.assertIn("加密连接尝试 2：已核验原配对头显", facts)
+        self.assertNotIn(ENDPOINT, " ".join(facts))
+        self.assertNotIn(TOKEN, " ".join(facts))
+
+    def test_unauthorized_transport_is_never_replaced(self):
+        with patch.object(w, "peers", side_effect=[[], [[ENDPOINT, "unauthorized"]]]):
+            with self.assertRaises(w.PairedTLSError) as failure:
+                self.discover()
+        self.assertEqual(failure.exception.code, "WIFI_TLS_UNAUTHORIZED")
+        self.adb.assert_called_once_with(SERVER, "connect", ENDPOINT)
+
+    def test_offline_on_first_server_does_not_hide_verified_second_server(self):
+        error = w.PairedTLSError("WIFI_TLS_OFFLINE", "offline", "")
+        with patch.object(w, "paired_tls_transport", side_effect=[error, "B3110"]) as connect:
+            route = w.discover_system_route(TOKEN, USB, SERVER, HOST, {SERVER: [], 5037: []}, "")
+        self.assertEqual(route, (5037, ENDPOINT, ENDPOINT, "B3110", w.TLS_SERVICE))
+        self.assertEqual(connect.call_args_list, [
+            call(TOKEN, SERVER, ENDPOINT, disconnect_mismatch=True),
+            call(TOKEN, 5037, ENDPOINT, disconnect_mismatch=True)])
+
     def test_wrong_wireless_device_is_disconnected(self):
         self.identity.side_effect = lambda device, server: (TOKEN if device == USB else "d" * 64, "B3110")
         with self.assertRaises(w.PairedTLSError) as failure:

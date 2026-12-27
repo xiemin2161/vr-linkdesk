@@ -1298,37 +1298,63 @@ def paired_tls_transport(token, server, endpoint, *, disconnect_mismatch=False):
     state = ""
     try:
         existing = next((row[1] for row in peers(server, include_inactive=True) if row[0] == endpoint), "")
-        if existing != "device":
-            try:
-                result = via(server, "connect", endpoint).lower()
-            except subprocess.CalledProcessError as error:
-                result = (error.stderr or error.stdout or b"").decode("utf-8", errors="replace").lower()
-        if any(reason in result for reason in ("no route", "unreachable", "10065", "10051")):
-            return ""
-        if "refused" in result or "10061" in result:
-            raise PairedTLSError("WIFI_TLS_REFUSED", "头显拒绝了无线调试连接。",
-                                 "请在头显确认无线调试已开启，再点击连接。")
-        for delay in (0, .35, .8):
-            if delay:
-                time.sleep(delay)
-            state = next((row[1] for row in peers(server, include_inactive=True) if row[0] == endpoint), "")
-            if state == "device":
+        for attempt in range(2):
+            if attempt or existing != "device":
                 try:
-                    model = verify_auto_peer(token, server, endpoint, connecting=True)
-                except IdentityUnavailable as exc:
-                    if delay < .8:
-                        continue
-                    raise PairedTLSError("WIFI_PRIVATE_QUERY_FAILED", str(exc), "请保持头显唤醒并检查网络。") from exc
-                if model:
-                    return model
-                if (disconnect_mismatch and not existing
-                        and (result == "connected" or result == f"connected to {endpoint}")):
+                    result = via(server, "connect", endpoint).lower()
+                except subprocess.CalledProcessError as error:
+                    result = (error.stderr or error.stdout or b"").decode("utf-8", errors="replace").lower()
+                reply = next((label for marker, label in (
+                    ("unauthorized", "尚未授权"), ("authenticate", "认证失败"),
+                    ("refused", "连接被拒绝"), ("10061", "连接被拒绝"),
+                    ("timed out", "连接超时"), ("10060", "连接超时"),
+                    ("no route", "无路由"), ("unreachable", "网络不可达"),
+                    ("10065", "网络不可达"), ("10051", "网络不可达"),
+                    ("already connected", "已有连接"), ("connected", "已发起连接"),
+                    ("failed", "连接失败"), ("cannot", "无法连接"),
+                ) if marker in result), "返回结果待核验")
+                _observe("WIFI", f"加密连接尝试 {attempt + 1}：{reply}")
+            if any(reason in result for reason in ("no route", "unreachable", "10065", "10051")):
+                return ""
+            if "refused" in result or "10061" in result:
+                raise PairedTLSError("WIFI_TLS_REFUSED", "头显拒绝了无线调试连接。",
+                                     "请在头显确认无线调试已开启，再点击连接。")
+            for delay in (0, .35, .8, 1, 1.5):
+                if delay:
+                    time.sleep(delay)
+                state = next((row[1] for row in peers(server, include_inactive=True) if row[0] == endpoint), "")
+                status_label = {
+                    "device": "在线", "offline": "离线", "unauthorized": "尚未授权",
+                    "connecting": "连接中", "authorizing": "授权中", "": "无目标传输",
+                }.get(state, "其他状态")
+                _observe("WIFI", f"加密连接尝试 {attempt + 1}：传输{status_label}")
+                if state == "device":
                     try:
-                        via(server, "disconnect", endpoint)
-                    except (OSError, subprocess.SubprocessError):
-                        pass
-                raise PairedTLSError("WIFI_TLS_IDENTITY_MISMATCH", "未能核验原配对头显的身份或调试授权。",
-                                     "请确认当前头显及无线调试状态。")
+                        model = verify_auto_peer(token, server, endpoint, connecting=True)
+                    except IdentityUnavailable as exc:
+                        _observe("WIFI", "加密传输在线，头显身份暂未返回")
+                        if delay < 1.5:
+                            continue
+                        raise PairedTLSError("WIFI_PRIVATE_QUERY_FAILED", str(exc), "请保持头显唤醒并检查网络。") from exc
+                    if model:
+                        _observe("WIFI", f"加密连接尝试 {attempt + 1}：已核验原配对头显")
+                        return model
+                    if (disconnect_mismatch and (attempt or not existing)
+                            and (result == "connected" or result == f"connected to {endpoint}")):
+                        try:
+                            via(server, "disconnect", endpoint)
+                        except (OSError, subprocess.SubprocessError):
+                            pass
+                    raise PairedTLSError("WIFI_TLS_IDENTITY_MISMATCH", "未能核验原配对头显的身份或调试授权。",
+                                         "请确认当前头显及无线调试状态。")
+                if state == "unauthorized" or "authenticate" in result or "unauthorized" in result:
+                    break
+            if (attempt or state != "offline" or "authenticate" in result
+                    or "unauthorized" in result):
+                break
+            # A stale ADB transport can survive a successful connect command.
+            _observe("WIFI", "加密传输仍离线，重新建立目标端点连接")
+            via(server, "disconnect", endpoint)
     except (OSError, subprocess.SubprocessError) as error:
         raise PairedTLSError("WIFI_PRIVATE_QUERY_FAILED", "本机专用无线调试服务未返回连接结果。",
                              "请检查 VR LinkDesk 的本地网络权限后重试。") from error
@@ -2286,14 +2312,23 @@ def discover_system_route(token, device, server, host, routes, remembered, *, wa
             live = auto_route(token, routes, False, endpoint, tls_only=True)
             if live:
                 return live[0], live[1], endpoint, live[3], TLS_SERVICE
+        route_failure = None
         for candidate in dict.fromkeys((server, *routes)):
-            model = paired_tls_transport(token, candidate, endpoint, disconnect_mismatch=True)
+            try:
+                model = paired_tls_transport(token, candidate, endpoint, disconnect_mismatch=True)
+            except PairedTLSError as error:
+                if error.code not in ("WIFI_TLS_OFFLINE", "WIFI_TLS_HANDSHAKE_FAILED"):
+                    raise
+                route_failure = error
+                continue
             if model:
                 return candidate, endpoint, endpoint, model, TLS_SERVICE
-        if sys.platform == "darwin":
+        if sys.platform == "darwin" and route_failure is None:
             recovered = recover_paired_tls(token, endpoint, routes)
             if recovered:
                 return recovered
+        if route_failure:
+            raise route_failure
         raise PairedTLSError("WIFI_TLS_UNREACHABLE", "本机无法访问头显无线调试端口。",
                              "请确认两端接入同一局域网，检查本机 ADB 的网络访问权限后重试。")
     route = auto_route(token, routes, True, remembered if not remembered.endswith(":5555") else "", tls_only=True)
