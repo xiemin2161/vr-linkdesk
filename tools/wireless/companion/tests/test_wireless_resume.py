@@ -703,6 +703,17 @@ public class WirelessResumeTest {
 
 
 class WirelessResumeTest(unittest.TestCase):
+    def test_awake_switch_stays_interactive_without_desktop(self):
+        src = HERE.parent / "spatial/src/main/java/com/picoforge/linkdesk/companion"
+        panel = (src / "LinkDeskPanel.kt").read_text()
+        activity = (src / "SpatialActivity.kt").read_text()
+        self.assertIn("!app.awakeBusy, awake, onClick = app::toggleAwake", panel)
+        self.assertNotIn("awake != null &&", panel)
+        self.assertIn("if (localAwakeMode || contact == null)", activity)
+        self.assertIn("check(lock.isHeld)", activity)
+        self.assertIn("check(!held.isHeld)", activity)
+        self.assertIn("android.permission.WAKE_LOCK", (HERE.parent / "AndroidManifest.xml").read_text())
+
     def test_poll_reports_independent_preference_and_actual_state(self):
         poll = (HERE.parent / "src/com/picoforge/linkdesk/companion/TransferSession.java").read_text()
         wireless = (HERE.parent / "src/com/picoforge/linkdesk/companion/Wireless.java").read_text()

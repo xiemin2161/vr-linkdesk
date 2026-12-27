@@ -343,7 +343,8 @@ def report_wireless_disconnect(headset, links):
 
 # Keep every identity check, but pay for a single ADB round trip per check.
 IDENTITY_COMMAND = ("getprop ro.product.model; getprop ro.product.manufacturer; "
-                    "getprop ro.product.brand; getprop ro.serialno; echo END")
+                    "getprop ro.product.brand; getprop ro.serialno; echo END; "
+                    "getprop ro.build.display.id; getprop ro.build.version.release; echo VERSION_END")
 SPACE_PRO_IDENTITY_COMMAND = ("echo BEGIN; getprop ro.product.vendor.model; "
                               "getprop ro.product.vendor.manufacturer; getprop ro.product.vendor.brand; "
                               "getprop ro.adb.secure; echo END")
@@ -361,9 +362,11 @@ class UnsupportedDevice(RuntimeError):
 
 class HeadsetIdentity(tuple):
     """Keep the existing (token, model) API without exposing the serial in repr."""
-    def __new__(cls, manufacturer, brand, model, serial):
+    def __new__(cls, manufacturer, brand, model, serial, system_version=""):
         item = super().__new__(cls, (hashlib.sha256(serial.encode()).hexdigest(), model))
         item.details = dict(manufacturer=manufacturer, brand=brand, model=model, serial=serial)
+        if system_version:
+            item.details["systemVersion"] = system_version
         return item
 
 
@@ -425,10 +428,10 @@ def identity(target, server=None):
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         _usb_note("身份查询" + _failure_type(error))
         raise IdentityUnavailable("无法读取头显身份，请检查调试连接。") from None
-    if len(fields) != 5 or fields[-1] != "END":
+    if len(fields) < 5 or fields[4] != "END":
         _usb_note("身份字段不完整")
         raise IdentityUnavailable("无法核验头显身份，请检查连接。")
-    model, manufacturer, brand, serial, _ = (field.strip() for field in fields)
+    model, manufacturer, brand, serial, _ = (field.strip() for field in fields[:5])
     family = model_family(model)
     brands = {manufacturer.casefold(), brand.casefold()} - {"", "unknown", "null"}
     pico = bool(brands & PICO_BRANDS)
@@ -467,7 +470,15 @@ def identity(target, server=None):
     if serial.casefold() in ("", "unknown", "null", "0123456789abcdef"):
         _usb_note("硬件序列号无效")
         raise RuntimeError("无法核验头显序列号。")
-    return HeadsetIdentity(manufacturer, brand, model, serial)
+    # Optional OS metadata must not make a verified headset identity unavailable.
+    system_version = ""
+    if len(fields) == 8 and fields[-1] == "VERSION_END":
+        display_id, android_release = (field.strip() for field in fields[5:7])
+        if pico and display_id.casefold() not in ("", "unknown", "null"):
+            system_version = display_id if display_id.casefold().startswith("pico os ") else f"PICO OS {display_id}"
+        elif android_release.casefold() not in ("", "unknown", "null"):
+            system_version = f"Android {android_release}"
+    return HeadsetIdentity(manufacturer, brand, model, serial, system_version)
 
 
 def display(model):
@@ -1304,7 +1315,7 @@ def paired_tls_transport(token, server, endpoint, *, disconnect_mismatch=False):
                 try:
                     result = via(server, "connect", endpoint).lower()
                 except subprocess.CalledProcessError as error:
-                    result = (error.stderr or error.stdout or b"").decode("utf-8", errors="replace").lower()
+                    result = ((error.stdout or b"") + b" " + (error.stderr or b"")).decode("utf-8", errors="replace").lower()
                 reply = next((label for marker, label in (
                     ("unauthorized", "尚未授权"), ("authenticate", "认证失败"),
                     ("refused", "连接被拒绝"), ("10061", "连接被拒绝"),
@@ -1312,6 +1323,8 @@ def paired_tls_transport(token, server, endpoint, *, disconnect_mismatch=False):
                     ("no route", "无路由"), ("unreachable", "网络不可达"),
                     ("10065", "网络不可达"), ("10051", "网络不可达"),
                     ("already connected", "已有连接"), ("connected", "已发起连接"),
+                    ("10054", "连接被重置"), ("10053", "本机中止连接"),
+                    ("10013", "本机拒绝网络访问"), ("reset by peer", "连接被重置"),
                     ("failed", "连接失败"), ("cannot", "无法连接"),
                 ) if marker in result), "返回结果待核验")
                 _observe("WIFI", f"加密连接尝试 {attempt + 1}：{reply}")
@@ -1350,6 +1363,12 @@ def paired_tls_transport(token, server, endpoint, *, disconnect_mismatch=False):
                                          "请确认当前头显及无线调试状态。")
                 if state == "unauthorized" or "authenticate" in result or "unauthorized" in result:
                     break
+            if windows and state == "offline" and "authenticate" not in result and "unauthorized" not in result:
+                # The original server can keep reconnecting an offline TCP transport
+                # while our private server is trying to authenticate the same endpoint.
+                import win_tls
+                win_tls.release_offline(sys.modules[__name__], server, endpoint)
+                break
             if windows and ("failed" in result or "cannot" in result or "10060" in result):
                 _observe("WIFI", "调试服务连接失败；停止重复请求同一服务")
                 break
@@ -1368,6 +1387,9 @@ def paired_tls_transport(token, server, endpoint, *, disconnect_mismatch=False):
     if state == "offline":
         raise PairedTLSError("WIFI_TLS_OFFLINE", "头显无线调试传输仍离线。",
                              "请唤醒头显，确认无线调试已开启后重试。")
+    if windows and not state:
+        raise PairedTLSError("WIFI_TLS_NO_TRANSPORT", "调试服务未建立头显无线连接。",
+                             "请重新插拔一次 USB，待头显显示已连接后再点「连接」。若仍失败，请检查无线调试授权和 adb.exe 网络权限。")
     raise PairedTLSError("WIFI_TLS_HANDSHAKE_FAILED", "头显无线调试握手未完成。",
                          "请在头显检查无线调试状态后重试。")
 
@@ -2285,6 +2307,9 @@ def refreshed_windows_route(token, routes, endpoint):
     """ADB may publish a verified TLS alias while the numeric connect is pending."""
     for candidate in routes:
         for row in server_devices(candidate if candidate is not None else 5037) or ():
+            if row[0] == endpoint and row[1] == "unauthorized":
+                raise PairedTLSError("WIFI_TLS_UNAUTHORIZED", "头显未确认本机的无线调试授权。",
+                                     "请在当前头显检查授权提示，再点击连接。")
             if row[1] != "device":
                 continue
             transport = row[0]
@@ -2328,6 +2353,15 @@ def discover_system_route(token, device, server, host, routes, remembered, *, wa
     if endpoint:
         events.step("发现无线调试服务", "succeeded", "WIFI_SERVICE_FROM_USB", "已通过 USB 获取头显无线调试端口。")
         events.step("验证无线连接", "running", "WIFI_RECONNECT", "正在连接并核验已配对的头显。")
+        # Windows may already have the exact TLS route on a different daemon.
+        # Check its live identity before opening another socket on the USB daemon.
+        if windows:
+            for candidate, rows in routes.items():
+                if any(row[0] == endpoint and row[1] == "device" for row in rows):
+                    model = verify_auto_peer(token, candidate, endpoint)
+                    if model:
+                        _observe("WIFI", "已核验并复用当前在线的加密连接")
+                        return candidate, endpoint, endpoint, model, TLS_SERVICE
         # ADB can expose an active TLS transport only under its mDNS name.
         # Verify that transport before requesting a duplicate numeric connection.
         if any(mdns_name(row[0]).endswith("." + TLS_SERVICE) for rows in routes.values() for row in rows):
@@ -2352,7 +2386,7 @@ def discover_system_route(token, device, server, host, routes, remembered, *, wa
                 model = paired_tls_transport(token, candidate, endpoint, disconnect_mismatch=True)
             except PairedTLSError as error:
                 if error.code not in ("WIFI_TLS_OFFLINE", "WIFI_TLS_HANDSHAKE_FAILED") and not (
-                        windows and error.code in ("WIFI_TLS_REFUSED", "WIFI_PRIVATE_QUERY_FAILED")):
+                        windows and error.code in ("WIFI_TLS_REFUSED", "WIFI_PRIVATE_QUERY_FAILED", "WIFI_TLS_NO_TRANSPORT")):
                     raise
                 route_failure = error
                 if windows:
@@ -2364,7 +2398,15 @@ def discover_system_route(token, device, server, host, routes, remembered, *, wa
                 return candidate, endpoint, endpoint, model, TLS_SERVICE
         if windows:
             import win_tls
-            recovered = win_tls.recover(sys.modules[__name__], token, endpoint, candidates)
+            try:
+                recovered = win_tls.recover(sys.modules[__name__], token, endpoint, candidates)
+            except PairedTLSError as error:
+                if error.code not in ("WIFI_TLS_NO_TRANSPORT", "WIFI_TLS_OFFLINE", "WIFI_TLS_HANDSHAKE_FAILED"):
+                    raise
+                # The original daemon may finish its own mDNS connection during fallback.
+                recovered = refreshed_windows_route(token, candidates, endpoint)
+                if not recovered:
+                    raise
             if recovered:
                 return recovered
         elif sys.platform == "darwin" and route_failure is None:

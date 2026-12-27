@@ -35,7 +35,7 @@ def _owns_listener(pid, port):
 
 def _start(w, port):
     executable = Path(w.__file__).resolve().with_name("adb.exe")
-    env = dict(os.environ, ADB_MDNS_AUTO_CONNECT="0")
+    env = dict(os.environ, ADB_MDNS_AUTO_CONNECT="0", ADB_USB="0", ADB_EMU="0")
     for key in ("ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_ADDRESS", "ANDROID_ADB_SERVER_PORT"):
         env.pop(key, None)
     return subprocess.Popen(
@@ -43,6 +43,30 @@ def _start(w, port):
          "linkdesk-network-only-" + uuid.uuid4().hex, "nodaemon", "server"],
         creationflags=0x08000000, env=env,  # CREATE_NO_WINDOW
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def release_offline(w, server, endpoint):
+    """Recheck the exact route before releasing a stalled Windows transport."""
+    port = server if server is not None else 5037
+    def snapshot():
+        rows = w.server_devices(port)
+        if any(row[:2] == [endpoint, "unauthorized"] for row in rows or ()):
+            raise w.PairedTLSError("WIFI_TLS_UNAUTHORIZED", "头显未确认本机的无线调试授权。",
+                                   "请在当前头显检查授权提示，再点击连接。")
+        return rows
+
+    rows = snapshot()
+    if rows is None or [row[1] for row in rows if row[0] == endpoint] != ["offline"]:
+        return
+    w.via(server, "disconnect", endpoint)
+    for delay in (0, .1, .25, .5):
+        if delay:
+            time.sleep(delay)
+        rows = snapshot()
+        if rows is not None and not any(row[0] == endpoint for row in rows):
+            w._observe("WIFI", "已释放目标离线连接；切换调试服务")
+            return
+    w._observe("WIFI", "尚未确认离线连接已释放；重新核验在线连接")
 
 
 def recover(w, token, endpoint, failed_servers):

@@ -1,7 +1,7 @@
 import Foundation
 
 struct HeadsetIdentity {
-    let manufacturer, brand, model, serial: String
+    let manufacturer, brand, model, serial, systemVersion: String
     let token: String?
 
     init(_ fields: [String:String]?) {
@@ -13,6 +13,7 @@ struct HeadsetIdentity {
         brand = display("brand")
         model = display("model")
         serial = display("serial")
+        systemVersion = display("systemVersion")
         token = fields?["token"]
     }
 

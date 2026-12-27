@@ -754,7 +754,7 @@ class StartupTests(unittest.TestCase):
         wx = Mock()
         wx.Menu.return_value.Append.side_effect = [Mock(GetId=lambda: 10), Mock(GetId=lambda: 11)]
         methods = self.setup_methods(wx)
-        first = dict(manufacturer="PICO", brand="PICO", model="B3110", serial="demo-one")
+        first = dict(manufacturer="PICO", brand="PICO", model="B3110", serial="demo-one", systemVersion="PICO OS 6.3.3")
         choices = [dict(first, token="A"), dict(first, token="B", serial="demo-two")]
         state = dict(usb=True, token="A", deviceIdentity=first, usbChoices=choices)
         window = self.flow_window(methods, auto_status=state)
@@ -777,7 +777,7 @@ class StartupTests(unittest.TestCase):
 
     def test_offline_identity_requires_same_bound_device_and_clears_on_revocation(self):
         window = self.flow_window(self.setup_methods(None), auto_status={
-            "usb": True, "token": "A", "deviceIdentity": {"serial": "demo-one"}},
+            "usb": True, "token": "A", "deviceIdentity": {"serial": "demo-one", "systemVersion": "PICO OS 6.3.3"}},
             direct_state={"paired": True, "headsetToken": "A"})
         window.render_device_flow()
         for status, expected in (({}, "demo-one"), ({"autoToken": "B"}, "未知"),
@@ -786,6 +786,7 @@ class StartupTests(unittest.TestCase):
             window.render_device_flow()
             window.identity_last_read.Show.assert_called_with(expected != "未知")
             window.identity_values["serial"].SetLabelText.assert_called_with(expected)
+            window.identity_values["systemVersion"].SetLabelText.assert_called_with("PICO OS 6.3.3" if expected != "未知" else "未知")
 
     def test_usb_picker_rechecks_deferred_choice_after_refresh(self):
         methods = self.setup_methods(None)

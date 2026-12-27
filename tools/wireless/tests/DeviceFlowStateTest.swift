@@ -3,12 +3,13 @@ import Foundation
 @main struct DeviceFlowStateTest {
     static func main() throws {
         let token = String(repeating: "a", count: 64)
-        let first = ["manufacturer":"PICO Company","brand":"PICO","model":"B3110","serial":"test-01","token":token]
+        let first = ["manufacturer":"PICO Company","brand":"PICO","model":"B3110","serial":"test-01","systemVersion":"PICO OS 6.3.3","token":token]
         let second = ["manufacturer":"PICO Company","brand":"PICO","model":"B3110","serial":"test-02","token":String(repeating:"b", count:64)]
         let choices = HeadsetIdentity.choices([first,first,second,["token":"test-01"],[:]])
         precondition(choices.count == 2 && choices.map(\.serial) == ["test-01","test-02"])
         precondition(choices[0].manufacturer == "PICO Company" && choices[0].brand == "PICO")
         precondition(choices[1].model == "B3110" && choices[1].token == second["token"])
+        precondition(choices[0].systemVersion == "PICO OS 6.3.3" && choices[1].systemVersion == "未知")
         precondition(HeadsetIdentity(nil).serial == "未知" && HeadsetIdentity.choices(nil).isEmpty)
         var base = DeviceFlowInput()
         base.ready = true

@@ -181,7 +181,9 @@ class WindowsDeviceFlowTests(unittest.TestCase):
 
     def test_identity_uses_only_confirmed_fields(self):
         self.assertEqual(device_flow.identity_values(None),
-                         dict(manufacturer="未知", brand="未知", model="未知", serial="未知"))
+                         dict(manufacturer="未知", brand="未知", model="未知", serial="未知", systemVersion="未知"))
+        self.assertEqual(device_flow.identity_values({"systemVersion": "PICO OS 6.3.3"})["systemVersion"],
+                         "PICO OS 6.3.3")
         self.assertEqual(device_flow.identity_values({"serial": "  DE\nMO ", "token": "secret"})["serial"],
                          "DE MO")
         self.assertFalse(device_flow.usb_choices({"usbChoices": [None, {}, {"token": ""}]}))
@@ -489,6 +491,63 @@ if __name__ == "__main__":
 
 
 class InstructionLayoutTests(unittest.TestCase):
+    def test_record_detail_height_is_bounded_and_scroll_position_survives_refresh(self):
+        import ast
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        source = Path(__file__).with_name("assistant.py")
+        cls = next(n for n in ast.parse(source.read_text(encoding="utf-8")).body
+                   if isinstance(n, ast.ClassDef) and n.name == "Assistant")
+        render = next(n for n in cls.body if getattr(n, "name", None) == "render_records")
+        for measured, expected in ((90, 90), (1000, 260)):
+            with self.subTest(measured=measured):
+                card, detail = MagicMock(), MagicMock()
+                card.GetSizer.return_value.CalcMin.return_value.height = 340
+                detail.GetSizer.return_value.CalcMin.return_value.height = measured
+                previous = MagicMock()
+                previous.GetViewStart.return_value = (0, 5)
+                entry = {"events": [{"taskId": "test"}]}
+                frame = MagicMock(entries=[entry], FromDIP=lambda n: n,
+                                  record_filter="全部", log_result=None,
+                                  expanded_records={"test"}, record_detail_views={"test": previous})
+                frame.history.ClientSize.width = 500
+                frame.record_category.return_value = "应用管理"
+                frame.saved_application.return_value = None
+                frame.task_record_contents.return_value = ("任务", "日期", ["耗时 1 秒", "长日志"], "succeeded", None)
+                wx = MagicMock()
+                labels = MagicMock()
+                scope = dict(wx=wx, RoundedSurface=lambda *a, **k: card,
+                             DeviceScroller=lambda *a, **k: detail, DeskLabel=labels,
+                             DeskButton=MagicMock(), desk_font=MagicMock(), icon_bitmap=MagicMock(),
+                             GLYPHS={"checkmark.circle": "", "chevron.down": ""},
+                             device_flow=SimpleNamespace(failure_summary=lambda rows: ""),
+                             CONTROL_TEXT_SIZE=13, ROW_ICON_SIZE=18, scroll_contents=MagicMock())
+                exec(compile(ast.Module(body=[render], type_ignores=[]), str(source), "exec"), scope)
+                scope["render_records"](frame)
+                detail.SetMinSize.assert_called_once_with((1, expected))
+                detail.Scroll.assert_called_once_with(0, 5)
+                card.SetMinSize.assert_called_once_with((472, 340))
+                self.assertEqual(frame.record_detail_views, {"test": detail})
+                labels.assert_called_with(detail, style=wx.ST_NO_AUTORESIZE)
+                frame.wrap_record_label.assert_called_with(labels.return_value, "长日志", 402)
+
+    def test_record_label_minimum_height_matches_wrapped_paint_lines(self):
+        import ast
+        from unittest.mock import MagicMock
+        source = Path(__file__).with_name("assistant.py")
+        cls = next(n for n in ast.parse(source.read_text(encoding="utf-8")).body
+                   if isinstance(n, ast.ClassDef) and n.name == "Assistant")
+        method = next(n for n in cls.body if getattr(n, "name", None) == "wrap_record_label")
+        wx, label, wrap = MagicMock(), MagicMock(), MagicMock(return_value="长文本\n换行\n第三行")
+        wx.ClientDC.return_value.GetCharHeight.return_value = 20
+        label.FromDIP.side_effect = lambda n: n * 2
+        scope = dict(wx=wx, wordwrap=wrap)
+        exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"), scope)
+        scope["wrap_record_label"](label, "长文本换行第三行", 160)
+        wrap.assert_called_once_with("长文本换行第三行", 160, wx.ClientDC.return_value, breakLongWords=True)
+        label.SetLabelText.assert_called_once_with("长文本\n换行\n第三行")
+        label.SetMinSize.assert_called_once_with((1, 64))
+
     def test_record_filter_repaints_gap_and_preserves_scroll_on_refresh(self):
         import ast
         from unittest.mock import MagicMock, call

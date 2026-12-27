@@ -3271,7 +3271,7 @@ struct DevicePage: View {
 
     private func identityField(_ title: String, _ value: String) -> some View {
         HStack(alignment:.firstTextBaseline,spacing:10) {
-            Text(title).foregroundStyle(.secondary).frame(width:46,alignment:.leading)
+            Text(title).foregroundStyle(.secondary).frame(width:60,alignment:.leading)
             Text(verbatim:value).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
         }.frame(maxWidth:.infinity,alignment:.leading)
     }
@@ -3311,6 +3311,7 @@ struct DevicePage: View {
                 identityField("型号",identity.model)
                 identityField("序列号",identity.serial)
             }
+            identityField("系统版本",identity.systemVersion)
         }
     }
 

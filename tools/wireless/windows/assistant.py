@@ -4112,7 +4112,7 @@ class Assistant(wx.Frame):
             title = DeskLabel(panel, label=label)
             title.SetFont(desk_font(13))
             title.SetForegroundColour("#737378")
-            title.SetMinSize(dip((46, -1)))
+            title.SetMinSize(dip((60, -1)))
             fields.Add(title, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, dip(10 if len(self.identity_values) % 2 else 0))
             value = IdentityValue(panel)
             bind_hand_cursor(value)
@@ -4363,7 +4363,7 @@ class Assistant(wx.Frame):
         self.deep_list = AppList(self, deep, deep=True)
         self.build_files_page(files)
         self.cleanup = CleanupPage(self, cleanup)
-        self.history = DeskScroller(records, style=wx.VSCROLL | wx.BORDER_NONE)
+        self.history = DeviceScroller(records, style=wx.VSCROLL | wx.BORDER_NONE)
         self.history.SetBackgroundColour("#FFFFFF")
         self.history.SetScrollRate(0, dip(12))
         history_content = scroll_contents(self.history, 28)
@@ -4414,6 +4414,7 @@ class Assistant(wx.Frame):
         self.saved_task_batch = None
         self.live_task_ids = set()
         self.task_record_labels = []
+        self.record_detail_views = {}
         self.record_timer = wx.Timer(self)
         self.Bind(wx.EVT_TIMER, self.update_task_elapsed, self.record_timer)
         if self.keep:
@@ -6239,11 +6240,24 @@ class Assistant(wx.Frame):
             self.render_records()
 
     def update_task_elapsed(self, event=None):
-        if event is not None and self.history.ClientSize.width != self.record_width:
+        if event is not None and (self.history.ClientSize.width != self.record_width
+                                  or self.FromDIP(100) != self.record_scale):
             self.render_records()
             return
-        for label, started, prefix in self.task_record_labels:
-            label.SetLabel(f"{prefix}   进行中 {max(0, int(time() - started))} 秒")
+        for label, started, prefix, width in self.task_record_labels:
+            height = label.GetMinSize().height
+            self.wrap_record_label(label, f"{prefix}   进行中 {max(0, int(time() - started))} 秒", width)
+            if event is not None and height != label.GetMinSize().height:
+                self.render_records()
+                return
+
+    @staticmethod
+    def wrap_record_label(label, text, width):
+        dc = wx.ClientDC(label)
+        dc.SetFont(label.GetFont())
+        wrapped = wordwrap(text, max(1, width), dc, breakLongWords=True)
+        label.SetLabelText(wrapped)
+        label.SetMinSize((1, (wrapped.count("\n") + 1) * dc.GetCharHeight() + label.FromDIP(2)))
 
     def task_record_contents(self, entry):
         if isinstance(entry, list) or "legacy" in entry:
@@ -6304,16 +6318,20 @@ class Assistant(wx.Frame):
         page = host.GetParent()
         dip = self.FromDIP
         self.record_width = host.ClientSize.width
-        card_width = min(dip(760), max(dip(300), self.record_width - dip(28)))
+        self.record_scale = dip(100)
+        card_width = min(dip(760), max(1, self.record_width - dip(28)))
         layout = self.history_rows
         # The filter strip and list are siblings. When the second row appears,
         # Windows must repaint the strip of background formerly under card 1.
         page.Freeze()
         try:
+            scroll_position = (0, 0) if reset_scroll else tuple(host.GetViewStart())
+            detail_positions = {key: view.GetViewStart()[1] for key, view in self.record_detail_views.items()}
             if reset_scroll:
                 host.Scroll(0, 0)
             layout.Clear(True)
             self.task_record_labels = []
+            self.record_detail_views = {}
             for outcome, choice in self.log_buttons.items():
                 choice.set_selected(outcome == self.log_result)
             selected = self.record_filter
@@ -6392,25 +6410,49 @@ class Assistant(wx.Frame):
                     disclosure.SetForegroundColour("#0657FF")
                     disclosure.Bind(wx.EVT_BUTTON, lambda _, tid=task_id: self.toggle_record(tid))
                     lines.append(None)
-                if not structured or expanded:
-                    lines.extend(details[1:] if structured else details)
-                for i, text in enumerate(lines):
-                    if text is None:
-                        body.Add(disclosure, 0, wx.EXPAND | wx.TOP, dip(6))
-                        continue
-                    for part in text.splitlines():
-                        line = DeskLabel(card)
-                        secondary = 0 < i <= metadata_index or part.startswith(("代码：", "建议："))
-                        line.SetForegroundColour("#727278" if secondary else "#282828")
-                        line.SetFont(desk_font(11 if secondary else CONTROL_TEXT_SIZE, i == 0))
-                        if text == failure:
-                            line.SetForegroundColour("#FF3B30")
-                            line.SetFont(desk_font(12))
-                        line.SetLabelText(part)
-                        line.Wrap(max(dip(240), card_width - dip(28 + ROW_ICON_SIZE + 12 + (52 if icon else 0))))
-                        body.Add(line, 0, wx.TOP, dip(0 if i == 0 else 3 if i > 1 and secondary else 5))
-                        if i == metadata_index and started is not None:
-                            self.task_record_labels.append((line, started, date))
+                text_width = max(1, card_width - dip(28 + ROW_ICON_SIZE + 12 + (52 if icon else 0)))
+
+                def add_lines(parent, target, texts, first_index, width):
+                    for i, text in enumerate(texts, first_index):
+                        if text is None:
+                            target.Add(disclosure, 0, wx.EXPAND | wx.TOP, dip(6))
+                            continue
+                        for part in text.splitlines():
+                            line = DeskLabel(parent, style=wx.ST_NO_AUTORESIZE)
+                            secondary = 0 < i <= metadata_index or part.startswith(("代码：", "建议："))
+                            line.SetForegroundColour("#727278" if secondary else "#282828")
+                            line.SetFont(desk_font(11 if secondary else CONTROL_TEXT_SIZE, i == 0))
+                            if text == failure:
+                                line.SetForegroundColour("#FF3B30")
+                                line.SetFont(desk_font(12))
+                            self.wrap_record_label(line, part, width)
+                            target.Add(line, 0, wx.EXPAND | wx.TOP, dip(0 if i == 0 else 3 if i > 1 and secondary else 5))
+                            if i == metadata_index and started is not None:
+                                self.task_record_labels.append((line, started, date, width))
+
+                add_lines(card, body, lines, 0, text_width)
+                detail_lines = details[1:] if structured and expanded else details if not structured else []
+                if detail_lines:
+                    detail = DeviceScroller(card, style=wx.VSCROLL | wx.BORDER_NONE)
+                    detail.SetBackgroundColour(card.GetBackgroundColour())
+                    detail.SetScrollRate(0, dip(12))
+                    detail_body = scroll_contents(detail, 12)
+                    add_lines(detail, detail_body, detail_lines, len(lines), max(1, text_width - dip(12)))
+                    detail_height = min(detail.GetSizer().CalcMin().height, dip(260))
+                    detail.SetMinSize((1, detail_height))
+                    body.Add(detail, 0, wx.EXPAND)
+                    self.record_detail_views[task_id if structured else id(entry)] = detail
+
+                    def forward_detail_wheel(event, view=detail):
+                        position, visible, total = view.scroll_metrics()
+                        up = event.GetWheelRotation() > 0
+                        if total <= visible or (position == 0 if up else position + visible >= total):
+                            event.SetEventObject(host)
+                            host.GetEventHandler().ProcessEvent(event)
+                        else:
+                            event.Skip()
+
+                    detail.Bind(wx.EVT_MOUSEWHEEL, forward_detail_wheel)
                 if structured and expanded:
                     actions = wx.BoxSizer(wx.HORIZONTAL)
                     def control(label, callback):
@@ -6429,14 +6471,23 @@ class Assistant(wx.Frame):
                 row.Add(body, 1, wx.EXPAND)
                 card.SetSizer(wx.BoxSizer(wx.VERTICAL))
                 card.GetSizer().Add(row, 1, wx.EXPAND | wx.ALL, dip(14))
-                card.SetMinSize((card_width, -1))
+                card.SetMinSize((card_width, card.GetSizer().CalcMin().height))
                 layout.Add(card, 0, wx.ALIGN_CENTER_HORIZONTAL | wx.BOTTOM, dip(10))
-            host.Layout()
             host.FitInside()
+            host.Layout()
+            for key, detail in self.record_detail_views.items():
+                detail.FitInside()
+                detail.Layout()
+                detail.Scroll(0, detail_positions.get(key, 0))
+                detail.overlay_bar.sync()
+            if not reset_scroll and tuple(host.GetViewStart()) != scroll_position:
+                host.Scroll(*scroll_position)
         finally:
             page.Thaw()
         if reset_scroll:
             page.Refresh(eraseBackground=True)
+        else:
+            host.Refresh(eraseBackground=True)
         self.update_task_elapsed()
 
     def enqueue(self, paths):

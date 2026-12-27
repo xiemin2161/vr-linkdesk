@@ -163,17 +163,17 @@ internal fun LinkDeskPanel(
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         DeviceGlyph(R.drawable.connection_awake)
-                        Label("保持头显唤醒", 15, if (awake == null) Disabled else Ink)
+                        Label("保持头显唤醒", 15, Ink)
                         HelpButton("保持头显唤醒") {
-                            app.explain("保持头显唤醒", "摘下头显后保持唤醒，耗电会增加。")
+                            app.explain("保持头显唤醒", "连接电脑时可调整系统自动息屏。本机模式仅在助手进程运行期间请求保持亮屏，关闭后按系统设置息屏。保持亮屏会增加耗电。")
                         }
                         Spacer(Modifier.weight(1f))
-                        if (awake == null) Label("状态未知", 13, Secondary)
+                        if (app.localAwakeMode) Label("本机", 13, Secondary)
                         LiftedControl(Modifier.size(48.dp).semantics {
                             contentDescription = "保持头显唤醒"
-                            if (awake == null) stateDescription = "状态未知"
-                        }, awake != null && !app.awakeBusy, awake == true, onClick = app::toggleAwake) { back, front ->
-                            SwitchTrack(awake == true, back, front)
+                            stateDescription = if (awake) "已开启" else "已关闭"
+                        }, !app.awakeBusy, awake, onClick = app::toggleAwake) { back, front ->
+                            SwitchTrack(awake, back, front)
                         }
                     }
                     HomeRule()

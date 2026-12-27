@@ -43,6 +43,8 @@ class WinTlsTests(unittest.TestCase):
         self.assertEqual(args[0][5:], ["nodaemon", "server"])
         self.assertEqual(kwargs["creationflags"], 0x08000000)
         self.assertEqual(kwargs["env"]["ADB_MDNS_AUTO_CONNECT"], "0")
+        self.assertEqual(kwargs["env"]["ADB_USB"], "0")
+        self.assertEqual(kwargs["env"]["ADB_EMU"], "0")
         self.assertNotIn("ADB_SERVER_SOCKET", kwargs["env"])
         self.w.paired_tls_transport.assert_called_once_with("token", 49311, self.endpoint, disconnect_mismatch=True)
         self.w.save_network_server.assert_called_once_with(49311)

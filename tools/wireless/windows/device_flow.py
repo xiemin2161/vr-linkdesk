@@ -14,7 +14,8 @@ STEP_TITLES = {
 
 ACTIONABLE = {"pair", "prepare", "connect", "disconnect", "auto-on", "auto-off"}
 
-IDENTITY_FIELDS = (("manufacturer", "厂商"), ("brand", "品牌"), ("model", "型号"), ("serial", "序列号"))
+IDENTITY_FIELDS = (("manufacturer", "厂商"), ("brand", "品牌"), ("model", "型号"), ("serial", "序列号"),
+                   ("systemVersion", "系统版本"))
 
 
 def companion_version(state, direct):

@@ -7,6 +7,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import org.json.JSONObject
 import com.picoforge.linkdesk.companion.HeadsetOperation.Op.*
 import com.picoforge.linkdesk.companion.HeadsetOperation.Step.*
@@ -26,7 +27,7 @@ class SpatialActivity : SpatialLaunchActivity() {
     override fun dump(prefix: String, fd: java.io.FileDescriptor?, writer: java.io.PrintWriter, args: Array<out String>?) {
         super.dump(prefix, fd, writer, args)
         val awake = panel.awakeEnabled
-        writer.println("$prefix LinkDesk awakeKnown=${awake != null} awakeEnabled=${awake == true} awakeBusy=${panel.awakeBusy}")
+        writer.println("$prefix LinkDesk awakeKnown=true awakeEnabled=$awake awakeLocal=${panel.localAwakeMode} awakeBusy=${panel.awakeBusy}")
         panel.state.computer?.let { row ->
             writer.println("$prefix LinkDesk row=0 wifi=${row.wireless} assistant=${row.status} named=${row.name.isNotBlank()} custom=${row.custom} system=${row.system} usb=${row.usb}")
         }
@@ -107,8 +108,10 @@ class SpatialApplication : Application() {
     private data class AwakeContact(val peer: Pairing, val network: Network)
     private data class AwakeResult(val contact: AwakeContact, val enabled: Boolean, val message: String)
 
-    internal var awakeEnabled by mutableStateOf<Boolean?>(null)
-        private set
+    private var remoteAwake by mutableStateOf<Boolean?>(null)
+    private var localLock by mutableStateOf<PowerManager.WakeLock?>(null)
+    internal val localAwakeMode get() = localLock != null || remoteAwake == null
+    internal val awakeEnabled get() = localLock?.isHeld == true || remoteAwake == true
     internal var awakeBusy by mutableStateOf(false)
         private set
     private var awakeContact: AwakeContact? = null
@@ -127,7 +130,7 @@ class SpatialApplication : Application() {
         awakeKey = null
         awakeRetryAt = 0L
         awakeContact = null
-        awakeEnabled = null
+        remoteAwake = null
     }
 
     private fun isWifi(network: Network): Boolean =
@@ -140,7 +143,7 @@ class SpatialApplication : Application() {
         if (!awakePolling) return
         if (awakeContact?.let(::contactAvailable) == false) {
             awakeContact = null
-            awakeEnabled = null
+            remoteAwake = null
             awakeKey = null
         }
         if (readingAwake || awakeBusy) return
@@ -150,7 +153,7 @@ class SpatialApplication : Application() {
         val computer = state.computer
         if (network == null || computer == null || computer.status != "已连接") {
             awakeContact = null
-            awakeEnabled = null
+            remoteAwake = null
             awakeKey = null
             return
         }
@@ -160,18 +163,49 @@ class SpatialApplication : Application() {
         requestAwake("status", AwakeContact(computer.peer, network))
     }
 
+    // A spatial panel may lose focus while the user looks at another window.
+    // Keep the lock on the application, never on an Activity or a transient composition.
+    @Suppress("DEPRECATION")
+    private fun toggleLocalAwake() {
+        val held = localLock
+        val operation = if (held?.isHeld == true) AWAKE_DISABLE else AWAKE_ENABLE
+        record(operation, REQUESTED)
+        val success = runCatching {
+            if (held?.isHeld == true) {
+                held.release()
+                check(!held.isHeld)
+                localLock = null
+            } else {
+                val power = checkNotNull(getSystemService(PowerManager::class.java))
+                val lock = power.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK, "VRLinkDesk:Headset")
+                lock.acquire()
+                check(lock.isHeld)
+                localLock = lock
+            }
+        }.isSuccess
+        record(operation, if (success) COMPLETED else FAILED)
+        showNotice(when {
+            !success -> "未能切换本机唤醒，请检查头显电源设置。"
+            localLock != null -> "已开启本机唤醒，助手进程结束后自动释放。"
+            remoteAwake == true -> "本机唤醒已关闭，电脑设置的保持唤醒仍开着。"
+            else -> "已关闭本机唤醒，息屏时间由系统设置决定。"
+        })
+    }
+
     internal fun toggleAwake() {
         if (!awakePolling || awakeBusy) return
-        val enabled = awakeEnabled ?: return
-        val operation = if (enabled) AWAKE_DISABLE else AWAKE_ENABLE
-        record(operation, REQUESTED)
         val contact = awakeContact?.takeIf(::contactAvailable)
-        if (contact == null) {
-            record(operation, FAILED)
-            refreshAwake()
-            showNotice("已断开电脑连接，请等待重新连接。")
+        if (localAwakeMode || contact == null) {
+            if (localLock == null && remoteAwake == true) {
+                refreshAwake()
+                showNotice("请先恢复电脑连接，再关闭电脑设置的保持唤醒。")
+                return
+            }
+            toggleLocalAwake()
             return
         }
+        val enabled = awakeEnabled
+        record(if (enabled) AWAKE_DISABLE else AWAKE_ENABLE, REQUESTED)
         requestAwake(if (enabled) "off" else "on", contact)
     }
 
@@ -198,7 +232,7 @@ class SpatialApplication : Application() {
                 if (generation == awakeGeneration && awakePolling) {
                     val current = result?.takeIf { contactAvailable(it.contact) }
                     awakeContact = current?.contact
-                    awakeEnabled = current?.enabled
+                    remoteAwake = current?.enabled
                     if (current == null) {
                         awakeKey = null
                         awakeRetryAt = android.os.SystemClock.elapsedRealtime() + 10_000

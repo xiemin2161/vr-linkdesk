@@ -125,11 +125,13 @@ class WirelessTests(unittest.TestCase):
                  "ro.product.model": self.model, "ro.product.manufacturer": self.manufacturer,
                  "ro.product.brand": self.manufacturer, "ro.adb.secure": "1",
                  "service.adb.tcp.port": self.tcp_port, "ro.build.version.sdk": getattr(self, "sdk", "29"),
+                 "ro.build.display.id": getattr(self, "display_id", "6.3.3"), "ro.build.version.release": getattr(self, "android_release", "16"),
                  "service.adb.tls.port": getattr(self, "tls_port", "")}
         if args[1] == "usb-device1":
             props["ro.serialno"] = getattr(self, "second_serial", self.serial)
         if command == (wireless.IDENTITY_COMMAND,):
-            return "\n".join([props[part.split()[1]] for part in command[0].split("; ")[:-1]] + ["END"])
+            return "\n".join(props[part.split()[1]] if part.startswith("getprop ") else part.split()[1]
+                             for part in command[0].split("; "))
         if command == (wireless.SPACE_PRO_IDENTITY_COMMAND,):
             return "\n".join(("BEGIN", self.model, self.manufacturer, self.manufacturer, "1", "END"))
         if command == ("cmd", "adb", "is-wifi-supported"):
@@ -1158,6 +1160,20 @@ class WirelessTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     wireless.identity(ENDPOINT)
 
+    def test_identity_prefers_pico_os_and_falls_back_to_android(self):
+        base = "B3110\nPico\nPICO\ntest-serial\nEND"
+        with patch.object(wireless, "shell") as shell:
+            for suffix, expected in (("\n6.3.3\n16\nVERSION_END", "PICO OS 6.3.3"),
+                                     ("\nPICO OS 6.3.3\n16\nVERSION_END", "PICO OS 6.3.3"),
+                                     ("\n\n16\nVERSION_END", "Android 16"),
+                                     ("\nunknown\nnull\nVERSION_END", ""), ("\n6.3.3", ""), ("", "")):
+                shell.return_value = base + suffix
+                current = wireless.identity(ENDPOINT)
+                self.assertEqual(current[0], TOKEN)
+                self.assertEqual(current.details.get("systemVersion", ""), expected)
+            shell.return_value = "Quest 3\nMeta\nMeta\ntest-serial\nEND\nAB123\n16\nVERSION_END"
+            self.assertEqual(wireless.identity(ENDPOINT).details["systemVersion"], "Android 16")
+
     def test_reconnect_verifies_identity(self):
         self.enrolled()
         self.run_mode("connect")
@@ -1372,10 +1388,12 @@ class WirelessTests(unittest.TestCase):
         self.usb, self.usb_count, self.second_serial = True, 2, "second-serial"
         initial = self.run_mode("status", windows=True)
         self.assertEqual(initial["deviceIdentity"]["serial"], self.serial)
+        self.assertEqual(initial["deviceIdentity"]["systemVersion"], "PICO OS 6.3.3")
         choice = next(c for c in initial["usbChoices"] if c["serial"] == self.second_serial)
         self.run_mode("select-usb", choice["token"], windows=True)
         selected = self.run_mode("status", windows=True)
         self.assertEqual(selected["deviceIdentity"]["serial"], self.second_serial)
+        self.assertEqual(selected["deviceIdentity"]["systemVersion"], "PICO OS 6.3.3")
         self.assertNotIn(self.second_serial, repr(selected["connectionLog"]))
         self.usb_count = 1
         with self.assertRaises(RuntimeError):
