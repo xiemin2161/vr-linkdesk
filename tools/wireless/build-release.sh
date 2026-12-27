@@ -14,10 +14,11 @@ if [[ -d .codex/work/dmg/packages/ds_store ]]; then export PYTHONPATH="$PWD/.cod
 mkdir -p dist/history
 base_info=$(python3.12 -B tools/wireless/release_assets.py base)
 previous=$(head -n 1 <<< "$base_info")
+suffix="from-$previous-to-$version-Delta"
 stamp=$(date -u +%Y%m%d-%H%M%S)
 for old in dist/VR-LinkDesk-*-Delta.{exe,zip}; do
     [[ -f "$old" ]] || continue
-    [[ "$old" == *"-to-$version-Delta."* ]] && continue
+    [[ "$old" == *"-$suffix."* ]] && continue
     mv "$old" "dist/history/$(basename "${old%.*}")-$stamp.${old##*.}"
 done
 LINKDESK_SPATIAL_APK="$PWD/dist/VR-LinkDesk-PICO-arm64-$version.apk"
@@ -38,12 +39,12 @@ export LINKDESK_SPATIAL_APK
 [[ -f "$mac" ]] || bash tools/wireless/build.sh
 [[ -f "$win" ]] || python3.12 -B tools/wireless/windows/build.py
 base_info=$(python3.12 -B tools/wireless/release_assets.py base)
+[[ "$(head -n 1 <<< "$base_info")" == "$previous" ]] || { echo "GitHub 最新正式版已变化，请重新开始构建。"; exit 1; }
 old_apk=$(tail -n 1 <<< "$base_info")
-suffix="from-$previous-to-$version-Delta"
 [[ -f "dist/VR-LinkDesk-macOS-arm64-$suffix.zip" ]] || python3.12 -B tools/wireless/mac_delta.py build "$previous" "$version" dist
 [[ -f "dist/VR-LinkDesk-Windows-x64-$suffix.exe" ]] || python3.12 -B tools/wireless/windows/build_delta.py "$previous"
 apk_delta="dist/VR-LinkDesk-PICO-arm64-$suffix.zip"
 [[ -f "$apk_delta" ]] || python3.12 -B tools/wireless/companion/apk_delta.py build "$old_apk" "$LINKDESK_SPATIAL_APK" "$apk_delta"
-python3.12 -B tools/wireless/release_assets.py finish
+python3.12 -B tools/wireless/release_assets.py finish "$previous"
 python3.12 -B tools/wireless/release_assets.py verify
 (cd dist && shasum -a 256 -c SHA256SUMS.txt)

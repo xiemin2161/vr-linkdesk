@@ -1,14 +1,11 @@
 """Upload a complete verified set to an existing GitHub draft and publish it."""
 import json
 import os
-import re
 from pathlib import Path
 import subprocess
 import sys
 
-from release_assets import digest, manifest
-
-REPO = "xiemin2161/vr-linkdesk"
+from release_assets import REPO, digest, official_apk, verify_manifest
 
 
 def gh(*args):
@@ -34,15 +31,13 @@ def publish():
     target = Path("VERSION").read_text().strip()
     tag = "v" + target
     sums = dist / "SHA256SUMS.txt"
-    content = sums.read_text()
-    match = re.search(r"-from-([0-9.]+)-to-", content)
-    if not match or manifest(dist, match[1], target) != content:
-        sys.exit("请先完成三端全量及增量构建并校验。")
+    previous, content = verify_manifest(dist, target)
     expected = {name: ((dist / name).stat().st_size, "sha256:" + value)
                 for value, name in (line.split() for line in content.splitlines())}
     expected[sums.name] = (sums.stat().st_size, "sha256:" + digest(sums))
     api = f"repos/{REPO}/releases"
-    if json.loads(gh("api", api + "/latest"))["tag_name"] != "v" + match[1]:
+    published, _, _, _ = official_apk(json.loads(gh("api", api + "/latest")), target)
+    if published != previous:
         sys.exit("增量基版与 GitHub 最新正式版不一致。")
     drafts = [r for r in json.loads(gh("api", api + "?per_page=100"))
               if r["tag_name"] == tag and r["draft"] and not r["prerelease"]]

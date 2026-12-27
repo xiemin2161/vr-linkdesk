@@ -18,13 +18,13 @@
 
 ## 下载 0.103.0
 
-**升级提示**　增量包仅适用于 0.102.1。首次安装或从 0.102.0、0.102.2 等其他版本升级，请选择完整包。 [增量安装步骤](docs/增量更新.md)
+**从 GitHub 上一正式版 0.102.0 升级**　只需下载对应平台的一个增量包，即可直接升级到 0.103.0。首次安装、使用 0.102.1 或 0.102.2 测试版等其他版本时，请选择完整包。 [增量安装步骤](docs/增量更新.md)
 
-| 平台 | 完整包 | 0.102.1 → 0.103.0 增量包 |
+| 平台 | 完整包 | 0.102.0 → 0.103.0 增量包 |
 | --- | --- | --- |
-| Mac（Apple Silicon，macOS 14 及以上） | [DMG · 185.77 MB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.103.0/VR-LinkDesk-macOS-arm64-0.103.0.dmg) | [ZIP · 13.25 MB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.103.0/VR-LinkDesk-macOS-arm64-from-0.102.1-to-0.103.0-Delta.zip) |
-| Windows 10 / 11（x64） | [EXE · 176.91 MB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.103.0/VR-LinkDesk-Windows-x64-0.103.0-Setup.exe) | [EXE · 9.05 MB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.103.0/VR-LinkDesk-Windows-x64-from-0.102.1-to-0.103.0-Delta.exe) |
-| 通用头显助手（Android 11 及以上，ARM64） | [APK · 28.14 MB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.103.0/VR-LinkDesk-PICO-arm64-0.103.0.apk) | [ZIP · 3.85 MB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.103.0/VR-LinkDesk-PICO-arm64-from-0.102.1-to-0.103.0-Delta.zip) |
+| Mac（Apple Silicon，macOS 14 及以上） | [DMG · 185.77 MB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.103.0/VR-LinkDesk-macOS-arm64-0.103.0.dmg) | [ZIP · 13.25 MB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.103.0/VR-LinkDesk-macOS-arm64-from-0.102.0-to-0.103.0-Delta.zip) |
+| Windows 10 / 11（x64） | [EXE · 176.91 MB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.103.0/VR-LinkDesk-Windows-x64-0.103.0-Setup.exe) | [EXE · 9.05 MB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.103.0/VR-LinkDesk-Windows-x64-from-0.102.0-to-0.103.0-Delta.exe) |
+| 通用头显助手（Android 11 及以上，ARM64） | [APK · 28.14 MB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.103.0/VR-LinkDesk-PICO-arm64-0.103.0.apk) | [ZIP · 3.85 MB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.103.0/VR-LinkDesk-PICO-arm64-from-0.102.0-to-0.103.0-Delta.zip) |
 
 Windows 可直接运行增量安装程序。Mac 和头显的增量 ZIP 需要先重建应用。使用电脑端时，可通过 USB 自动同步内置头显助手。
 
@@ -41,9 +41,9 @@ Windows 操作日志的长详情可在卡片内滚动。如果第 4 步提示未
 4c72cb61f91f54ba8cc6d316b36d74b2dd4c06d5364f0940e5231d5a1c9192f2  VR-LinkDesk-macOS-arm64-0.103.0.dmg
 cd1272f2ced465913d6495ddbdcfef0ee1ba6a41de3830491bd43684f1ed1100  VR-LinkDesk-Windows-x64-0.103.0-Setup.exe
 6e4a9f753d5de8b81e2e6c266b5229cbe889ee108470575d8797d5381b110f9d  VR-LinkDesk-PICO-arm64-0.103.0.apk
-d10bed8d088212106887830b2f3d8cb2f293f69ed60bd3f5a3e3b3e95044cbbf  VR-LinkDesk-macOS-arm64-from-0.102.1-to-0.103.0-Delta.zip
-0e82a37dfdb99efc08bcf228d099d83a54832b0b930f471367b309ff946bc113  VR-LinkDesk-Windows-x64-from-0.102.1-to-0.103.0-Delta.exe
-67ce5865e44293031b02c9e680a4163eb2a3a28f1a3a83b9d6d8a37415ce9250  VR-LinkDesk-PICO-arm64-from-0.102.1-to-0.103.0-Delta.zip
+2ed70260afb4b79506475a66401f598a799126a09ccd84bc10c79e3b88cb7625  VR-LinkDesk-macOS-arm64-from-0.102.0-to-0.103.0-Delta.zip
+604013682ff540bedef35699baf4e90422af203fe7ed646490730a7dc993d3e9  VR-LinkDesk-Windows-x64-from-0.102.0-to-0.103.0-Delta.exe
+6fd03fdc45543c80be3d0dd1fb52ce1863ba4a6800e1fc35a1886ae1a85b56e0  VR-LinkDesk-PICO-arm64-from-0.102.0-to-0.103.0-Delta.zip
 ```
 
 </details>
