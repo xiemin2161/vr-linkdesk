@@ -11,18 +11,27 @@ import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.util.Locale;
+import java.util.concurrent.*;
 import java.util.function.LongConsumer;
-import javax.net.ssl.HttpsURLConnection;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 public final class CompanionUpdate {
     private static final String REPO = "xiemin2161/vr-linkdesk";
     private static final String API = "https://api.github.com/repos/" + REPO + "/releases/latest";
+    private static final String RELEASE = "https://github.com/" + REPO + "/releases/";
+    private static final long MAX_PACKAGE = 256L * 1024 * 1024;
+    private static final long CHECK_CACHE_NS = 30_000_000_000L;
+    private static String cachedInstalled;
+    private static CompanionUpdate cachedUpdate;
+    private static long cachedAt;
     public final String version;
     private final String url, digest;
     private final long size;
     private CompanionUpdate delta;
+    private String apiAssetUrl;
+    private volatile String resolvedUrl;
+    private volatile boolean preferApi;
 
     CompanionUpdate delta() { return delta; }
 
@@ -78,45 +87,55 @@ public final class CompanionUpdate {
             if (!name.equals(asset.getString("name"))) continue;
             long size = asset.getLong("size");
             String hash = asset.getString("digest");
-            if (!url.equals(asset.getString("browser_download_url")) || size <= 0 || size > 256L*1024*1024
+            if (!url.equals(asset.getString("browser_download_url")) || size <= 0 || size > MAX_PACKAGE
                     || !hash.matches("sha256:[a-fA-F0-9]{64}")) throw new IOException();
-            return new CompanionUpdate(version, url, hash.substring(7), size);
+            CompanionUpdate result = new CompanionUpdate(version, url, hash.substring(7), size);
+            long id = asset.optLong("id", 0);
+            if (id > 0) result.apiAssetUrl = "https://api.github.com/repos/" + REPO + "/releases/assets/" + id;
+            return result;
         }
         return null;
     }
 
-    private static HttpsURLConnection connect(String location, boolean release, long offset) throws IOException {
-        URL target = new URL(location);
-        for (int redirects = 0; redirects <= 3; redirects++) {
-            String host = target.getHost();
-            if (!"https".equals(target.getProtocol()) || target.getUserInfo() != null || target.getPort() != -1
-                    || !(release ? "github.com".equals(host) || "release-assets.githubusercontent.com".equals(host)
-                    || "objects.githubusercontent.com".equals(host) : "api.github.com".equals(host))) {
-                throw new IOException();
-            }
-            HttpsURLConnection conn = (HttpsURLConnection) target.openConnection();
-            boolean transfer = false;
-            try {
-                conn.setConnectTimeout(8000);
-                conn.setReadTimeout(12000);
-                conn.setInstanceFollowRedirects(false);
-                conn.setRequestProperty("User-Agent", "VR-LinkDesk-PICO");
-                conn.setRequestProperty("Accept-Encoding", "identity");
-                if (offset > 0) conn.setRequestProperty("Range", "bytes=" + offset + "-");
-                int status = conn.getResponseCode();
-                if (status == 301 || status == 302 || status == 307 || status == 308) {
-                    String next = conn.getHeaderField("Location");
-                    if (next == null) throw new IOException();
-                    target = new URL(target, next);
-                    continue;
-                }
-                transfer = true;
-                return conn;
-            } finally {
-                if (!transfer) conn.disconnect();
-            }
+    static ReleaseHttp.Response connect(String location, boolean release, String range) throws IOException {
+        return ReleaseHttp.open(new URL(location), release, range, true);
+    }
+
+    static String latestVersion(URL redirect) throws IOException {
+        ReleaseHttp.checked(redirect, true);
+        if (!"github.com".equals(redirect.getHost()) || redirect.getQuery() != null) throw new IOException();
+        String prefix = "/" + REPO + "/releases/tag/v";
+        if (!redirect.getPath().startsWith(prefix)) throw new IOException();
+        String version = redirect.getPath().substring(prefix.length());
+        code(version);
+        return version;
+    }
+
+    static String manifestDigest(String manifest, String name) throws IOException {
+        String hash = null;
+        for (String line : manifest.split("\\r?\\n")) {
+            if (!line.matches("[a-fA-F0-9]{64}  [A-Za-z0-9._-]+")) continue;
+            if (!name.equals(line.substring(66))) continue;
+            if (hash != null) throw new IOException();
+            hash = line.substring(0, 64);
         }
-        throw new IOException();
+        return hash;
+    }
+
+    static long attachmentSize(int status, String range, long length) throws IOException {
+        long size;
+        if (status == 206 && range != null && range.matches("bytes 0-0/[1-9][0-9]{0,8}")
+                && (length == 1 || length < 0)) {
+            size = Long.parseLong(range.substring("bytes 0-0/".length()));
+        } else if (status == 200 && range == null) size = length;
+        else throw new IOException();
+        if (size <= 0 || size > MAX_PACKAGE) throw new IOException();
+        return size;
+    }
+
+    static boolean acceptedSegment(int status, String range, long length, long start, long end, long size) {
+        return status == 206 && ("bytes " + start + "-" + end + "/" + size).equals(range)
+                && (length < 0 || length == end - start + 1);
     }
 
     static long acceptedOffset(int status, String range, long length, long offset, long size) throws IOException {
@@ -131,32 +150,80 @@ public final class CompanionUpdate {
     private static class OversizedResponse extends IOException {}
 
     private static long copy(InputStream input, OutputStream output, long start, long limit, long until,
-                             LongConsumer progress) throws IOException {
-        long count = start;
+                             LongConsumer progress, boolean detectSlow) throws IOException {
+        long count = start, checkpoint = start, checked = System.nanoTime();
         byte[] buffer = new byte[65536];
         for (int n; (n = input.read(buffer)) != -1;) {
             count += n;
             if (count > limit) throw new OversizedResponse();
-            if (System.nanoTime() > until || Thread.currentThread().isInterrupted()) throw new IOException();
+            long now = System.nanoTime();
+            if (now > until || Thread.currentThread().isInterrupted()) throw new IOException();
             output.write(buffer, 0, n);
             progress.accept(count);
+            if (detectSlow && now - checked >= 10_000_000_000L && count < limit) {
+                if (count - checkpoint < 640 * 1024) throw new IOException();
+                checked = now;
+                checkpoint = count;
+            }
         }
         return count;
     }
 
-    public static CompanionUpdate check(Context context) throws Exception {
+    private static String readText(String location, boolean release, int limit) throws IOException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         long until = System.nanoTime() + 15_000_000_000L;
-        HttpsURLConnection conn = connect(API, false, 0);
-        try {
-            if (conn.getResponseCode() != 200 || conn.getContentLengthLong() > 2097152) throw new IOException();
-            try (InputStream input = conn.getInputStream()) {
-                copy(input, bytes, 0, 2097152, until, ignored -> {});
-            }
-        } finally {
-            conn.disconnect();
+        try (ReleaseHttp.Response response = connect(location, release, null)) {
+            if (response.status != 200 || response.length > limit) throw new IOException();
+            copy(response.body, bytes, 0, limit, until, ignored -> {}, false);
         }
-        return select(new JSONObject(bytes.toString(StandardCharsets.UTF_8.name())), current(context));
+        return bytes.toString(StandardCharsets.UTF_8.name());
+    }
+
+    private static CompanionUpdate fallbackAsset(String manifest, String version, String name) throws IOException {
+        String digest = manifestDigest(manifest, name);
+        if (digest == null) return null;
+        String url = RELEASE + "download/v" + version + "/" + name;
+        try (ReleaseHttp.Response response = connect(url, true, "bytes=0-0")) {
+            return new CompanionUpdate(version, url, digest,
+                    attachmentSize(response.status, response.header("content-range"), response.length));
+        }
+    }
+
+    private static CompanionUpdate fallback(String installed) throws IOException {
+        String version;
+        URL latest = new URL(RELEASE + "latest");
+        try (ReleaseHttp.Response response = ReleaseHttp.open(latest, true, null, false)) {
+            if (!response.redirect() || response.header("location") == null) throw new IOException();
+            version = latestVersion(new URL(latest, response.header("location")));
+        }
+        if (code(version) <= code(installed)) return null;
+        String manifest = readText(RELEASE + "download/v" + version + "/SHA256SUMS.txt", true, 65536);
+        CompanionUpdate full = fallbackAsset(manifest, version, "VR-LinkDesk-PICO-arm64-" + version + ".apk");
+        if (full == null) throw new NoHeadsetPackage();
+        try {
+            CompanionUpdate patch = fallbackAsset(manifest, version,
+                    "VR-LinkDesk-PICO-arm64-from-" + installed + "-to-" + version + "-Delta.zip");
+            if (patch != null && patch.size < full.size) full.delta = patch;
+        } catch (IOException invalidDelta) { /* full package can still be offered for explicit consent */ }
+        return full;
+    }
+
+    public static synchronized CompanionUpdate check(Context context) throws Exception {
+        String installed = current(context);
+        if (installed.equals(cachedInstalled) && System.nanoTime() - cachedAt < CHECK_CACHE_NS) return cachedUpdate;
+        String metadata;
+        try {
+            metadata = readText(API, false, 2097152);
+        } catch (IOException unavailable) {
+            if (Thread.currentThread().isInterrupted()) throw unavailable;
+            metadata = null;
+        }
+        // Never replace a rejected API identity or digest with alternate metadata.
+        CompanionUpdate result = metadata == null ? fallback(installed) : select(new JSONObject(metadata), installed);
+        cachedInstalled = installed;
+        cachedUpdate = result;
+        cachedAt = System.nanoTime();
+        return result;
     }
 
     private static Signature signer(PackageInfo info) throws IOException {
@@ -208,31 +275,21 @@ public final class CompanionUpdate {
         if (partial.length() > size || Files.isSymbolicLink(partial.toPath())) Files.deleteIfExists(partial.toPath());
 
         if (partial.length() < size) {
-            long offset = partial.length();
-            long until = System.nanoTime() + 180_000_000_000L;
-            HttpsURLConnection conn = connect(url, true, offset);
-            try {
-                if (offset > 0 && conn.getResponseCode() == 416) {
-                    conn.disconnect();
-                    offset = 0;
-                    conn = connect(url, true, 0);
-                }
-                long start = acceptedOffset(conn.getResponseCode(), conn.getHeaderField("Content-Range"),
-                        conn.getContentLengthLong(), offset, size);
-                progress.accept(start);
-                try (InputStream input = conn.getInputStream();
-                     OutputStream output = new FileOutputStream(partial, start > 0)) {
-                    if (copy(input, output, start, size, until, progress) != size) throw new IOException();
-                }
-            } catch (OversizedResponse e) {
-                Files.deleteIfExists(partial.toPath());
-                throw e;
-            } finally {
-                conn.disconnect();
+            long until = System.nanoTime() + TimeUnit.MINUTES.toNanos(30);
+            if (size - partial.length() >= 4L * 1024 * 1024) {
+                try {
+                    try (ReleaseHttp.Response probe = transferConnect("bytes=0-0")) {
+                        if (!acceptedSegment(probe.status, probe.header("content-range"), probe.length, 0, 0, size))
+                            throw new IOException();
+                    }
+                    fetchSegments(partial, Math.min(until, System.nanoTime() + 100_000_000_000L), progress);
+                } catch (InterruptedException stopped) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException(stopped);
+                } catch (IOException unsupportedOrSlow) { /* resume with the established single-stream path */ }
             }
-        } else {
-            progress.accept(size);
-        }
+            if (partial.length() < size) fetchSingle(partial, until, progress);
+        } else progress.accept(size);
 
         try {
             if (!matches(partial)) throw new IOException();
@@ -241,6 +298,161 @@ public final class CompanionUpdate {
             throw invalid;
         }
         return partial;
+    }
+
+    private static boolean usable(ReleaseHttp.Response response) {
+        String type = response.header("content-type");
+        return (response.status == 200 || response.status == 206 || response.status == 416)
+                && (type == null || !type.toLowerCase(Locale.ROOT).contains("json"));
+    }
+
+    private ReleaseHttp.Response transferConnect(String range) throws IOException {
+        String resolved = resolvedUrl;
+        if (resolved != null) {
+            try {
+                ReleaseHttp.Response response = connect(resolved, true, range);
+                if (usable(response)) return response;
+                response.close();
+            } catch (IOException expiredOrSlow) { /* obtain a fresh official redirect */ }
+            preferApi = true;
+            resolvedUrl = null;
+        }
+        synchronized (this) {
+            if (resolvedUrl != null) {
+                try {
+                    ReleaseHttp.Response response = connect(resolvedUrl, true, range);
+                    if (usable(response)) return response;
+                    response.close();
+                } catch (IOException expiredOrSlow) { /* obtain a fresh official redirect */ }
+                resolvedUrl = null;
+                preferApi = true;
+            }
+            String[] entries = preferApi ? new String[] {apiAssetUrl, url} : new String[] {url, apiAssetUrl};
+            for (String entry : entries) {
+                if (entry == null) continue;
+                try {
+                    ReleaseHttp.Response response = connect(entry, true, range);
+                    if (usable(response)) {
+                        resolvedUrl = response.url.toString();
+                        return response;
+                    }
+                    response.close();
+                } catch (IOException unavailable) { /* try the second official GitHub entry */ }
+            }
+        }
+        throw new IOException();
+    }
+
+    private void routeSlow(ReleaseHttp.Response response) {
+        response.slow();
+        preferApi = true;
+        if (response.url.toString().equals(resolvedUrl)) resolvedUrl = null;
+    }
+
+    private void fetchSingle(File partial, long until, LongConsumer progress) throws IOException {
+        IOException failure = null;
+        for (int attempt = 0; attempt < 3 && System.nanoTime() < until; attempt++) {
+            if (Thread.currentThread().isInterrupted()) throw new IOException();
+            long offset = partial.length();
+            if (offset == size) return;
+            ReleaseHttp.Response response = null;
+            try {
+                response = transferConnect(offset > 0 ? "bytes=" + offset + "-" : null);
+                if (offset > 0 && response.status == 416) {
+                    response.close();
+                    offset = 0;
+                    response = transferConnect(null);
+                }
+                long start = acceptedOffset(response.status, response.header("content-range"), response.length, offset, size);
+                progress.accept(start);
+                try (OutputStream output = new FileOutputStream(partial, start > 0)) {
+                    if (copy(response.body, output, start, size, until, progress, attempt < 2) != size) throw new IOException();
+                }
+                return;
+            } catch (OversizedResponse e) {
+                Files.deleteIfExists(partial.toPath());
+                throw e;
+            } catch (IOException e) {
+                failure = e;
+                if (response != null) routeSlow(response);
+            } finally {
+                if (response != null) response.close();
+            }
+        }
+        throw failure == null ? new IOException() : failure;
+    }
+
+    private void fetchSegments(File partial, long until, LongConsumer progress) throws IOException, InterruptedException {
+        long offset = partial.length(), remaining = size - offset;
+        int count = (int) Math.min(4, Math.max(2, remaining / (2 * 1024 * 1024)));
+        long segmentSize = (remaining + count - 1) / count;
+        File[] files = new File[count];
+        long[] received = new long[count];
+        ExecutorService workers = Executors.newFixedThreadPool(count);
+        CompletionService<Void> completions = new ExecutorCompletionService<>(workers);
+        try {
+            for (int i = 0; i < count; i++) files[i] = File.createTempFile("release-segment-", ".part.apk", partial.getParentFile());
+            for (int i = 0; i < count; i++) {
+                final int index = i;
+                long start = offset + i * segmentSize, end = Math.min(size - 1, start + segmentSize - 1);
+                completions.submit(() -> {
+                    fetchSegment(files[index], start, end, until, bytes -> {
+                        synchronized (received) {
+                            received[index] = bytes;
+                            long total = offset;
+                            for (long done : received) total += done;
+                            progress.accept(total);
+                        }
+                    });
+                    return null;
+                });
+            }
+            for (int i = 0; i < count; i++) {
+                Future<Void> done = completions.poll(Math.max(1, until - System.nanoTime()), TimeUnit.NANOSECONDS);
+                if (done == null) throw new IOException();
+                done.get();
+            }
+            // Only completed, validated ranges are appended to the original resumable file.
+            try (OutputStream output = new FileOutputStream(partial, true)) {
+                for (File segment : files) Files.copy(segment.toPath(), output);
+            }
+        } catch (ExecutionException failed) {
+            throw new IOException(failed.getCause());
+        } finally {
+            workers.shutdownNow();
+            try {
+                workers.awaitTermination(10, TimeUnit.SECONDS);
+            } finally {
+                for (File segment : files) if (segment != null) segment.delete();
+            }
+        }
+    }
+
+    private void fetchSegment(File file, long start, long end, long until, LongConsumer progress) throws IOException {
+        IOException failure = null;
+        for (int attempt = 0; attempt < 2 && System.nanoTime() < until; attempt++) {
+            if (Thread.currentThread().isInterrupted()) throw new IOException();
+            long offset = start + file.length();
+            if (offset == end + 1) return;
+            try (ReleaseHttp.Response response = transferConnect("bytes=" + offset + "-" + end)) {
+                if (!acceptedSegment(response.status, response.header("content-range"), response.length, offset, end, size)) {
+                    throw new IOException();
+                }
+                try (OutputStream output = new FileOutputStream(file, true)) {
+                    if (copy(response.body, output, offset - start, end - start + 1, until, progress, attempt == 0) != end - start + 1)
+                        throw new IOException();
+                } catch (IOException e) {
+                    routeSlow(response);
+                    throw e;
+                }
+                return;
+            } catch (OversizedResponse e) {
+                throw e;
+            } catch (IOException e) {
+                failure = e;
+            }
+        }
+        throw failure == null ? new IOException() : failure;
     }
 
     private boolean matches(File file) throws Exception {

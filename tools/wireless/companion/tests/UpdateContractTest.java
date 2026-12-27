@@ -1,6 +1,11 @@
 package com.picoforge.linkdesk.companion;
 
 import java.io.IOException;
+import java.io.ByteArrayInputStream;
+import java.net.URL;
+import java.net.InetAddress;
+import java.util.List;
+import java.nio.charset.StandardCharsets;
 import org.json.JSONObject;
 import org.json.JSONArray;
 
@@ -54,6 +59,44 @@ public final class UpdateContractTest {
         assertInvalidRange(206, "bytes 20-41/42", 21);
         assertInvalidRange(200, null, 41);
         assertInvalidRange(416, "bytes */42", 0);
+        assert CompanionUpdate.acceptedSegment(206, "bytes 10-19/42", 10, 10, 19, 42);
+        assert !CompanionUpdate.acceptedSegment(206, "bytes 10-20/42", 10, 10, 19, 42);
+        assert !CompanionUpdate.acceptedSegment(206, "bytes 10-19/43", 10, 10, 19, 42);
+        assert !CompanionUpdate.acceptedSegment(200, null, 42, 10, 19, 42);
+        assert CompanionUpdate.attachmentSize(206, "bytes 0-0/42", 1) == 42;
+        assert CompanionUpdate.attachmentSize(200, null, 42) == 42;
+        try {
+            CompanionUpdate.attachmentSize(206, "bytes 0-1/42", 2);
+            throw new AssertionError();
+        } catch (IOException expected) { }
+        String manifest = "a".repeat(64) + "  " + name + "\n" + "b".repeat(64) + "  " + deltaName + "\n";
+        assert CompanionUpdate.manifestDigest(manifest, name).equals("a".repeat(64));
+        assert CompanionUpdate.manifestDigest(manifest, "missing.apk") == null;
+        try {
+            CompanionUpdate.manifestDigest(manifest + manifest, name);
+            throw new AssertionError();
+        } catch (IOException expected) { }
+        assert CompanionUpdate.latestVersion(new URL("https://github.com/xiemin2161/vr-linkdesk/releases/tag/v0.50.0")).equals("0.50.0");
+        for (String invalid : new String[]{"https://github.com/other/vr-linkdesk/releases/tag/v0.50.0",
+                "https://github.com/xiemin2161/vr-linkdesk/releases/tag/v0.50.0?foo=1",
+                "http://github.com/xiemin2161/vr-linkdesk/releases/tag/v0.50.0",
+                "https://github.com.evil.test/xiemin2161/vr-linkdesk/releases/tag/v0.50.0"}) {
+            try {
+                CompanionUpdate.latestVersion(new URL(invalid));
+                throw new AssertionError(invalid);
+            } catch (IOException expected) { }
+        }
+        InetAddress ipv4 = InetAddress.getByName("192.0.2.1"), ipv42 = InetAddress.getByName("192.0.2.2");
+        InetAddress ipv6 = InetAddress.getByName("2001:db8::1");
+        assert ReleaseHttp.ordered(new InetAddress[]{ipv4, ipv42, ipv6}, "github.com").equals(List.of(ipv4, ipv6, ipv42));
+        ReleaseHttp.Body chunks = new ReleaseHttp.Body(new ByteArrayInputStream(
+                "2\r\nab\r\n3\r\ncde\r\n0\r\nX-Test: ok\r\n\r\n".getBytes(StandardCharsets.US_ASCII)), -1, true);
+        assert new String(chunks.readAllBytes(), StandardCharsets.US_ASCII).equals("abcde");
+        ReleaseHttp.Body truncated = new ReleaseHttp.Body(new ByteArrayInputStream(new byte[]{1}), 2, false);
+        try {
+            truncated.readAllBytes();
+            throw new AssertionError();
+        } catch (IOException expected) { }
         assert UpdateMotion.spatialOffset(0) == 26;
         assert UpdateMotion.spatialOffset(225) == 13;
         assert UpdateMotion.spatialOffset(450) == 0;

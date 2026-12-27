@@ -2,9 +2,11 @@ from hashlib import sha256
 from io import BytesIO
 import json
 from pathlib import Path
+import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from time import sleep
 import unittest
 from unittest.mock import Mock, patch
 from urllib.request import Request
@@ -14,6 +16,15 @@ import updater
 
 class Response(BytesIO):
     status = 200
+
+
+class Reply(Response):
+    def __init__(self, data=b"", status=200, headers=None, url=""):
+        super().__init__(data)
+        self.status, self.headers, self.url = status, headers or {}, url
+
+    def geturl(self):
+        return self.url
 
 
 def release(tag="v0.23.0", content=b"installer"):
@@ -114,15 +125,169 @@ class UpdateTests(unittest.TestCase):
             updater.select_update(payload, "0.22.0")
 
     def test_check_uses_fixed_latest_api_and_bounds_response(self):
-        with patch.object(updater, "build_opener") as opener:
+        with patch.object(updater, "_latest_cache", None), patch.object(updater, "build_opener") as opener:
             opener.return_value.open.return_value = Response(json.dumps(release()).encode())
             self.assertEqual(updater.check_latest("0.22.0").version, "0.23.0")
             request = opener.return_value.open.call_args.args[0]
             self.assertEqual(request.full_url, updater.LATEST_RELEASE)
             self.assertFalse(opener.call_args.args[0].hosts)
+            self.assertEqual(opener.call_args.args[1].proxies, {})
+            self.assertIsInstance(opener.call_args.args[2], updater.DirectHTTPSHandler)
             opener.return_value.open.return_value = Response(b" " * (updater.MAX_METADATA + 1))
-            with self.assertRaises(updater.UpdateError):
+            self.assertEqual(updater.check_latest("0.22.0").version, "0.23.0")
+            self.assertEqual(opener.return_value.open.call_count, 1)
+            with patch.object(updater, "monotonic", return_value=updater._latest_cache[1] + 1), \
+                 patch.object(updater, "fallback_update", side_effect=OSError), self.assertRaises(updater.UpdateError):
                 updater.check_latest("0.22.0")
+
+    def test_official_fallback_metadata_and_exact_redirect(self):
+        update = updater.select_update(release(), "0.22.0")
+        tag_url = updater.HOME_PAGE + "/releases/tag/v0.23.0"
+        manifest = f"{update.digest}  {update.name}\n".encode()
+        replies = [OSError("API unavailable"), Reply(url=tag_url), Reply(manifest),
+                   Reply(headers={"Content-Length": str(update.size)})]
+        with patch.object(updater, "_latest_cache", None), patch.object(updater, "direct_open", side_effect=replies) as fetch:
+            self.assertEqual(updater.check_latest("0.22.0"), update)
+            requests = [call.args[0] for call in fetch.call_args_list]
+            self.assertEqual([req.full_url for req in requests],
+                             [updater.LATEST_RELEASE, updater.LATEST_PAGE,
+                              updater.HOME_PAGE + "/releases/download/v0.23.0/SHA256SUMS.txt", update.url])
+            self.assertEqual([req.get_method() for req in requests], ["GET", "HEAD", "GET", "HEAD"])
+        origin = Request(updater.LATEST_PAGE, method="HEAD")
+        handler = updater.TrustedRedirect(("github.com",), release_tag=True)
+        self.assertEqual(handler.redirect_request(origin, None, 302, "Found", {}, tag_url).get_method(), "HEAD")
+        with self.assertRaises(updater.UpdateError):
+            handler.redirect_request(origin, None, 302, "Found", {}, "https://github.com/other/releases/tag/v0.23.0")
+        with patch.object(updater, "direct_open", side_effect=[Reply(url=tag_url), Reply(manifest * 2)]):
+            with self.assertRaises(updater.UpdateError):
+                updater.fallback_update("0.22.0")
+        delta = f"{update.digest}  VR-LinkDesk-Windows-x64-from-0.22.0-to-0.23.0-Delta.exe\n".encode()
+        with patch.object(updater, "direct_open", side_effect=[Reply(url=tag_url), Reply(manifest + delta),
+                                                             Reply(headers={"Content-Length": str(update.size)}), OSError()]):
+            self.assertEqual(updater.fallback_update("0.22.0"), update)
+
+    def test_direct_race_and_slow_route_priority(self):
+        v6 = (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001:db8::1", 443, 0, 0))
+        v4 = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.1", 443))
+        v6_again = (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001:db8::2", 443, 0, 0))
+        with patch.object(socket, "getaddrinfo", return_value=[v6, v6_again, v4]), \
+             patch.object(updater, "_slow_routes", {}):
+            self.assertEqual(updater.direct_addresses("github.com", 443), [v6, v4, v6_again])
+            updater.mark_slow(("github.com", v6[4][0]))
+            self.assertEqual(updater.direct_addresses("github.com", 443), [v4, v6_again, v6])
+        connection = updater.DirectHTTPSConnection("github.com", timeout=1)
+        v6_socket, v4_socket = Mock(), Mock()
+        v6_socket.connect.side_effect = lambda _: sleep(0.6)
+        with patch.object(updater, "direct_addresses", return_value=[v6, v4]), \
+             patch.object(updater, "_slow_routes", {}), \
+             patch.object(socket, "socket", side_effect=lambda family, *_: v6_socket if family == socket.AF_INET6 else v4_socket), \
+             patch.object(connection._context, "wrap_socket", side_effect=lambda sock, **_: sock) as tls:
+            connection.connect()
+            self.assertIs(connection.sock, v4_socket)
+            self.assertEqual(connection.route, ("github.com", v4[4][0]))
+            self.assertEqual(tls.call_args.kwargs["server_hostname"], "github.com")
+            sleep(0.5)
+            v6_socket.close.assert_called_once()
+
+    def test_parallel_uses_once_resolved_api_asset_url_and_verifies(self):
+        content = bytes(range(64))
+        payload = release(content=content)
+        payload["assets"][0]["id"] = 123
+        update = updater.select_update(payload, "0.22.0")
+        cdn = "https://release-assets.githubusercontent.com/test?signature=signed"
+        requests = []
+
+        def fetch(request, *_):
+            requests.append(request)
+            if request.full_url == update.url:
+                raise OSError("github.com connection failed")
+            if request.full_url == update.asset_api_url:
+                self.assertEqual(request.get_header("Accept"), "application/octet-stream")
+            start, end = (int(value) for value in request.get_header("Range")[6:].split("-"))
+            return Reply(content[start:end+1], 206, {"Content-Range": f"bytes {start}-{end}/{len(content)}"}, cdn)
+
+        with TemporaryDirectory() as directory, patch.object(updater, "update_cache", return_value=Path(directory)), \
+             patch.object(updater, "SEGMENT_MIN_SIZE", 8), patch.object(updater, "direct_open", side_effect=fetch):
+            installer = updater.download(update)
+            self.assertEqual(installer.read_bytes(), content)
+            self.assertEqual(sum(req.full_url == update.asset_api_url for req in requests), 1)
+            ranges = {req.get_header("Range") for req in requests if req.full_url == cdn}
+            self.assertEqual(ranges, {"bytes=0-15", "bytes=16-31", "bytes=32-47", "bytes=48-63"})
+
+    def test_failed_segment_preserves_contiguous_prefix_for_single_resume(self):
+        content = bytes(range(64))
+        update = updater.select_update(release(content=content), "0.22.0")
+        requests = []
+
+        def fetch(request, *_):
+            position = request.get_header("Range")
+            requests.append(position)
+            start_text, end_text = position[6:].split("-")
+            start, end = int(start_text), int(end_text or len(content) - 1)
+            if start == 16 and end == 31:
+                return Reply(content[start:end+1], 200, url=update.url)
+            return Reply(content[start:end+1], 206, {"Content-Range": f"bytes {start}-{end}/{len(content)}"}, update.url)
+
+        with TemporaryDirectory() as directory, patch.object(updater, "update_cache", return_value=Path(directory)), \
+             patch.object(updater, "SEGMENT_MIN_SIZE", 8), patch.object(updater, "direct_open", side_effect=fetch):
+            installer = updater.download(update)
+            self.assertEqual(requests[-1], "bytes=16-")
+            self.assertEqual(installer.read_bytes(), content)
+
+    def test_parallel_first_range_is_persisted_and_retried_from_written_offset(self):
+        content = bytes(range(64))
+        update = updater.select_update(release(content=content), "0.22.0")
+        requests = []
+        with TemporaryDirectory() as directory:
+            partial = Path(directory) / (update.digest + ".part")
+            class Interrupted(Reply):
+                def read1(self, size):
+                    if self.tell():
+                        self.assert_persisted()
+                        raise TimeoutError("connection stalled")
+                    return super().read1(4)
+
+                def assert_persisted(self):
+                    if partial.read_bytes() != content[:4]:
+                        raise AssertionError("first segment was not persisted")
+
+            def fetch(request, *_):
+                position = request.get_header("Range")
+                requests.append(position)
+                start, end = map(int, position[6:].split("-"))
+                response = Interrupted if position == "bytes=0-15" else Reply
+                return response(content[start:end+1], 206,
+                                {"Content-Range": f"bytes {start}-{end}/{len(content)}"}, update.url)
+
+            with patch.object(updater, "update_cache", return_value=Path(directory)), \
+                 patch.object(updater, "SEGMENT_MIN_SIZE", 8), patch.object(updater, "direct_open", side_effect=fetch):
+                installer = updater.download(update)
+                self.assertIn("bytes=4-15", requests)
+                self.assertEqual(installer.read_bytes(), content)
+
+    def test_last_single_attempt_accepts_slow_progress(self):
+        content = b"installer"
+        update = updater.select_update(release(content=content), "0.22.0")
+        attempts = []
+        def chunks(response, limit, seconds, *, fast=False):
+            attempts.append(fast)
+            if fast:
+                yield response.read(1)
+                raise updater.SlowRoute("slow route")
+            yield response.read()
+
+        def fetch(request, *_):
+            position = request.get_header("Range")
+            if not position:
+                return Reply(content, url=update.url)
+            start = int(position[6:-1])
+            return Reply(content[start:], 206, {"Content-Range": f"bytes {start}-8/9"}, update.url)
+
+        with TemporaryDirectory() as directory, patch.object(updater, "update_cache", return_value=Path(directory)), \
+             patch.object(updater, "direct_open", side_effect=fetch), patch.object(updater, "response_chunks", side_effect=chunks):
+            installer = updater.download(update)
+            self.assertEqual(attempts, [True, True, False])
+            self.assertEqual(installer.read_bytes(), content)
 
     def test_redirect_policy(self):
         origin = Request(f"{updater.HOME_PAGE}/releases/download/v1.0.0/file.exe")

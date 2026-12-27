@@ -4,6 +4,7 @@ import AppKit
 import AVFoundation
 import CoreAudio
 import CryptoKit
+import Network
 import OSLog
 import Security
 import ServiceManagement
@@ -714,20 +715,70 @@ enum MicrophoneRecovery {
 }
 
 private final class UpdateTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    struct SpeedWindow {
+        private var started:TimeInterval
+        private var bytes:Int64
+        init(now:TimeInterval, received:Int64) {
+            started = now
+            bytes = received
+        }
+        mutating func slow(now:TimeInterval, received:Int64) -> Bool {
+            let elapsed = now - started
+            guard elapsed >= 8 else { return false }
+            let rate = Double(received-bytes) / elapsed
+            started = now
+            bytes = received
+            return rate < 128 * 1024
+        }
+    }
+    private final class RequestTask: @unchecked Sendable {
+        private let lock = NSLock()
+        private var task:URLSessionTask?
+        private var cancelled = false
+        func start(_ task:URLSessionTask) {
+            lock.lock()
+            defer { lock.unlock() }
+            self.task = task
+            if cancelled { task.cancel() } else { task.resume() }
+        }
+        func cancel() {
+            lock.lock()
+            defer { lock.unlock() }
+            cancelled = true
+            task?.cancel()
+        }
+    }
+    private enum Mode {
+        case body
+        case latestTag
+        case assetSize
+        case range(Range<Int64>, Int64)
+    }
+    private struct Result {
+        let data: Data
+        let url: URL?
+        let size: Int64?
+    }
     private let hosts: Set<String>
     private let limit: Int64
     private let output: FileHandle?
-    private let completion: CheckedContinuation<Data,Error>
+    private let mode: Mode
+    private let retrySlow:Bool
+    private let completion: CheckedContinuation<Result,Error>
     private let progress: (@Sendable (Int64,Int64?) -> Void)?
     private var received: Int64 = 0
     private var expected: Int64?
     private var data = Data()
     private var failure: Error?
+    private var metadata: Result?
+    private var speedWindow:SpeedWindow?
 
-    init(hosts:Set<String>, limit:Int64, output:FileHandle?, progress:(@Sendable (Int64,Int64?) -> Void)?, completion:CheckedContinuation<Data,Error>) {
+    private init(hosts:Set<String>, limit:Int64, output:FileHandle?, mode:Mode, progress:(@Sendable (Int64,Int64?) -> Void)?, retrySlow:Bool, completion:CheckedContinuation<Result,Error>) {
         self.hosts = hosts
         self.limit = limit
         self.output = output
+        self.mode = mode
+        self.retrySlow = retrySlow
         self.progress = progress
         self.completion = completion
     }
@@ -738,35 +789,104 @@ private final class UpdateTransfer: NSObject, URLSessionDataDelegate, @unchecked
         return hosts.contains(host)
     }
 
-    static func fetch(_ url:URL, hosts:Set<String>, limit:Int64, output:FileHandle? = nil, progress:(@Sendable (Int64,Int64?) -> Void)? = nil) async throws -> Data {
-        guard allowed(url,hosts:hosts) else { throw UpdateError("更新下载地址无效。") }
-        return try await withCheckedThrowingContinuation { continuation in
-            let configuration = URLSessionConfiguration.ephemeral
-            configuration.timeoutIntervalForRequest = output == nil ? 30 : 60
-            configuration.timeoutIntervalForResource = output == nil ? 90 : 3600
-            let delegate = UpdateTransfer(hosts:hosts,limit:limit,output:output,progress:progress,completion:continuation)
-            let session = URLSession(configuration:configuration,delegate:delegate,delegateQueue:nil)
-            var request = URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData)
-            request.setValue("VR-LinkDesk",forHTTPHeaderField:"User-Agent")
-            if let output {
-                do { delegate.received = Int64(try output.seekToEnd()) }
-                catch { session.invalidateAndCancel(); continuation.resume(throwing:error); return }
-                delegate.configure(&request)
-            }
-            session.dataTask(with:request).resume()
+    static func fetch(_ url:URL, hosts:Set<String>, limit:Int64, output:FileHandle? = nil, progress:(@Sendable (Int64,Int64?) -> Void)? = nil, direct:Bool = false, retrySlow:Bool = false) async throws -> Data {
+        try await request(url,hosts:hosts,limit:limit,output:output,mode:.body,progress:progress,direct:direct,retrySlow:retrySlow).data
+    }
+
+    static func latestTagURL(_ url:URL) async throws -> URL {
+        guard let finalURL = try await request(url,hosts:["github.com"],limit:0,mode:.latestTag,direct:true).url else {
+            throw UpdateError("无法确认 GitHub 最新版本标签。")
         }
+        return finalURL
+    }
+
+    static func assetSize(_ url:URL, hosts:Set<String>, limit:Int64) async throws -> Int64 {
+        guard let size = try await request(url,hosts:hosts,limit:limit,mode:.assetSize,direct:true).size else {
+            throw UpdateError("无法确认 GitHub 安装包大小。")
+        }
+        return size
+    }
+
+    private static func assetLocation(_ url:URL, hosts:Set<String>, size:Int64) async throws -> URL {
+        let result = try await request(url,hosts:hosts,limit:size,mode:.assetSize,direct:true)
+        guard let finalURL = result.url, result.size == size else {
+            throw UpdateError("安装包大小与 GitHub 记录不符。")
+        }
+        return finalURL
+    }
+
+    private static func range(_ url:URL, hosts:Set<String>, bytes:Range<Int64>, total:Int64, retrySlow:Bool) async throws -> Data {
+        try await request(url,hosts:hosts,limit:Int64(bytes.count),mode:.range(bytes,total),direct:true,retrySlow:retrySlow).data
+    }
+
+    static func configuration(direct:Bool, streaming:Bool, bounded:Bool = false) -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = direct ? (bounded ? 10 : 20) : (streaming ? 60 : 30)
+        configuration.timeoutIntervalForResource = streaming ? 3600 : (direct ? 40 : 90)
+        if direct {
+            // Keep DNS, IPv4/IPv6 connection racing, TLS hostname and trust with CFNetwork.
+            configuration.connectionProxyDictionary = [
+                "HTTPEnable":0, "HTTPSEnable":0, "SOCKSEnable":0,
+                "ProxyAutoConfigEnable":0, "ProxyAutoDiscoveryEnable":0
+            ]
+            configuration.proxyConfigurations = []
+        }
+        return configuration
+    }
+
+    private static func request(_ url:URL, hosts:Set<String>, limit:Int64, output:FileHandle? = nil, mode:Mode, progress:(@Sendable (Int64,Int64?) -> Void)? = nil, direct:Bool, retrySlow:Bool = false) async throws -> Result {
+        guard allowed(url,hosts:hosts) else { throw UpdateError("更新下载地址无效。") }
+        let control = RequestTask()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let bounded:Bool
+                if case .body = mode { bounded = output == nil } else { bounded = true }
+                let configuration = configuration(direct:direct,streaming:output != nil,bounded:bounded)
+                if direct, url.host == "api.github.com", url.path == "/repos/xiemin2161/vr-linkdesk/releases/latest" {
+                    configuration.timeoutIntervalForRequest = 6
+                    configuration.timeoutIntervalForResource = 7
+                }
+                let delegate = UpdateTransfer(hosts:hosts,limit:limit,output:output,mode:mode,progress:progress,retrySlow:retrySlow,completion:continuation)
+                let session = URLSession(configuration:configuration,delegate:delegate,delegateQueue:nil)
+                var request = URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData)
+                request.setValue("VR-LinkDesk",forHTTPHeaderField:"User-Agent")
+                if let output {
+                    do { delegate.received = Int64(try output.seekToEnd()) }
+                    catch { session.invalidateAndCancel(); continuation.resume(throwing:error); return }
+                }
+                delegate.configure(&request)
+                control.start(session.dataTask(with:request))
+            }
+        } onCancel: { control.cancel() }
     }
 
     private func configure(_ request:inout URLRequest) {
-        request.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
-        if received > 0 { request.setValue("bytes=\(received)-",forHTTPHeaderField:"Range") }
+        if request.url?.host == "api.github.com",
+           request.url?.path.hasPrefix("/repos/xiemin2161/vr-linkdesk/releases/assets/") == true {
+            request.setValue("application/octet-stream",forHTTPHeaderField:"Accept")
+        }
+        switch mode {
+        case .body:
+            if output != nil {
+                request.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
+                if received > 0 { request.setValue("bytes=\(received)-",forHTTPHeaderField:"Range") }
+            }
+        case .latestTag:
+            request.httpMethod = "HEAD"
+        case .assetSize:
+            request.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
+            request.setValue("bytes=0-0",forHTTPHeaderField:"Range")
+        case let .range(bytes,_):
+            request.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
+            request.setValue("bytes=\(bytes.lowerBound)-\(bytes.upperBound-1)",forHTTPHeaderField:"Range")
+        }
     }
 
     func urlSession(_ session:URLSession, task:URLSessionTask, willPerformHTTPRedirection response:HTTPURLResponse,
                     newRequest request:URLRequest, completionHandler:@escaping (URLRequest?) -> Void) {
         if Self.allowed(request.url,hosts:hosts) {
             var next = request
-            if output != nil { configure(&next) }
+            configure(&next)
             completionHandler(next)
         }
         else {
@@ -778,8 +898,31 @@ private final class UpdateTransfer: NSObject, URLSessionDataDelegate, @unchecked
     func urlSession(_ session:URLSession, dataTask:URLSessionDataTask, didReceive response:URLResponse,
                     completionHandler:@escaping (URLSession.ResponseDisposition) -> Void) {
         do {
-            guard let http = response as? HTTPURLResponse, Self.allowed(response.url,hosts:hosts),
-                  response.expectedContentLength <= limit else { throw UpdateError("更新响应无效或超出大小限制。") }
+            guard let http = response as? HTTPURLResponse, Self.allowed(response.url,hosts:hosts) else {
+                throw UpdateError("更新响应无效或超出大小限制。")
+            }
+            switch mode {
+            case .latestTag:
+                guard http.statusCode == 200 else { throw UpdateError("无法确认 GitHub 最新版本标签。") }
+                metadata = Result(data:Data(),url:response.url,size:nil)
+                completionHandler(.cancel)
+                return
+            case .assetSize:
+                let size = try Self.probedSize(http,limit:limit)
+                metadata = Result(data:Data(),url:response.url,size:size)
+                completionHandler(.cancel)
+                return
+            case let .range(bytes,total):
+                guard Self.validRange(http,bytes:bytes,total:total) else {
+                    throw UpdateError("服务器不支持此次分段下载。")
+                }
+                expected = limit
+                if retrySlow { speedWindow = SpeedWindow(now:ProcessInfo.processInfo.systemUptime,received:received) }
+                completionHandler(.allow)
+                return
+            case .body: break
+            }
+            guard response.expectedContentLength <= limit else { throw UpdateError("更新响应无效或超出大小限制。") }
             if http.statusCode == 206, output != nil, received > 0 {
                 guard http.value(forHTTPHeaderField:"Content-Range") == "bytes \(received)-\(limit-1)/\(limit)" else {
                     throw UpdateError("服务器返回的续传位置不匹配，已停止写入。")
@@ -792,6 +935,7 @@ private final class UpdateTransfer: NSObject, URLSessionDataDelegate, @unchecked
                 }
             } else { throw UpdateError("GitHub 下载请求失败（HTTP \(http.statusCode)）。") }
             expected = output != nil ? limit : (response.expectedContentLength > 0 ? response.expectedContentLength : nil)
+            if retrySlow, output != nil { speedWindow = SpeedWindow(now:ProcessInfo.processInfo.systemUptime,received:received) }
         } catch {
             failure = failure ?? error
             completionHandler(.cancel)
@@ -808,6 +952,11 @@ private final class UpdateTransfer: NSObject, URLSessionDataDelegate, @unchecked
             if let output { try output.write(contentsOf:chunk) }
             else { data.append(chunk) }
             progress?(received,expected)
+            if let expected, received < expected,
+               speedWindow?.slow(now:ProcessInfo.processInfo.systemUptime,received:received) == true {
+                // The caller retries on a fresh connection, keeping the bytes written so far.
+                throw URLError(.timedOut)
+            }
         } catch {
             failure = error
             dataTask.cancel()
@@ -815,13 +964,120 @@ private final class UpdateTransfer: NSObject, URLSessionDataDelegate, @unchecked
     }
 
     func urlSession(_ session:URLSession, task:URLSessionTask, didCompleteWithError error:Error?) {
-        if let error = failure ?? error { completion.resume(throwing:error) }
-        else { completion.resume(returning:data) }
+        if let failure { completion.resume(throwing:failure) }
+        else if let metadata { completion.resume(returning:metadata) }
+        else if let error { completion.resume(throwing:error) }
+        else if case .range = mode, received != limit {
+            completion.resume(throwing:UpdateError("分段下载长度不匹配。"))
+        } else { completion.resume(returning:Result(data:data,url:task.response?.url,size:expected)) }
         session.finishTasksAndInvalidate()
+    }
+
+    static func validRange(_ http:HTTPURLResponse, bytes:Range<Int64>, total:Int64) -> Bool {
+        http.statusCode == 206 &&
+        http.value(forHTTPHeaderField:"Content-Range") == "bytes \(bytes.lowerBound)-\(bytes.upperBound-1)/\(total)" &&
+        (http.expectedContentLength == -1 || http.expectedContentLength == Int64(bytes.count)) &&
+        identityEncoding(http)
+    }
+
+    private static func identityEncoding(_ http:HTTPURLResponse) -> Bool {
+        guard let value = http.value(forHTTPHeaderField:"Content-Encoding") else { return true }
+        return value.lowercased() == "identity"
+    }
+
+    static func probedSize(_ http:HTTPURLResponse, limit:Int64) throws -> Int64 {
+        let size:Int64
+        if http.statusCode == 206, let value = http.value(forHTTPHeaderField:"Content-Range"),
+           value.hasPrefix("bytes 0-0/"), let total = Int64(value.dropFirst(10)),
+           validRange(http,bytes:0..<1,total:total) {
+            size = total
+        } else if http.statusCode == 200, identityEncoding(http) {
+            size = http.expectedContentLength
+        } else { throw UpdateError("无法确认 GitHub 安装包大小。") }
+        guard size > 0, size <= limit else { throw UpdateError("更新响应无效或超出大小限制。") }
+        return size
+    }
+
+    static func download(_ url:URL, alternate:URL?, hosts:Set<String>, limit:Int64, output:FileHandle, progress:@escaping @Sendable (Int64,Int64?) -> Void, retrySlow:Bool) async throws {
+        // The fixed repository's numeric asset API can reach the same official CDN when github.com is slow.
+        var source = url
+        var sourceHosts = hosts
+        if let alternate {
+            let apiHosts = hosts.union(["api.github.com"])
+            if let location = try? await assetLocation(alternate,hosts:apiHosts,size:limit) {
+                source = location
+                sourceHosts = location.host == "api.github.com" ? apiHosts : hosts
+            } else if let location = try? await assetLocation(url,hosts:hosts,size:limit) {
+                source = location
+            }
+        } else if let location = try? await assetLocation(url,hosts:hosts,size:limit) {
+            source = location
+        }
+        let remaining = limit - Int64(try output.seekToEnd())
+        if !retrySlow || remaining <= 4 * 1024 * 1024 {
+            _ = try await fetch(source,hosts:sourceHosts,limit:limit,output:output,progress:progress,direct:true,retrySlow:retrySlow)
+            return
+        }
+        do {
+            try await segmented(source,hosts:sourceHosts,limit:limit,output:output,progress:progress)
+        } catch {
+            try Task.checkCancellation()
+            // Only committed contiguous bytes remain in the partial file.
+            _ = try await fetch(source,hosts:sourceHosts,limit:limit,output:output,progress:progress,direct:true,retrySlow:retrySlow)
+        }
+    }
+
+    static func segmented(limit:Int64, output:FileHandle, progress:@escaping @Sendable (Int64,Int64?) -> Void,
+                          fetch:@escaping @Sendable (Range<Int64>) async throws -> Data) async throws {
+        var offset = Int64(try output.seekToEnd())
+        let segmentSize:Int64 = 4 * 1024 * 1024
+        while offset < limit {
+            let end = min(limit,offset + segmentSize * 4)
+            let segments = stride(from:offset,to:end,by:Int(segmentSize)).map { $0..<min(end,$0+segmentSize) }
+            // Finish a bounded batch before appending, preserving the resume offset on failure.
+            let blocks = try await withThrowingTaskGroup(of:(Int64,Data).self) { group in
+                for bytes in segments {
+                    group.addTask {
+                        let data = try await fetch(bytes)
+                        guard data.count == bytes.count else { throw UpdateError("分段下载长度不匹配。") }
+                        return (bytes.lowerBound,data)
+                    }
+                }
+                var blocks:[(Int64,Data)] = []
+                for try await block in group { blocks.append(block) }
+                return blocks.sorted { $0.0 < $1.0 }
+            }
+            for (_,data) in blocks {
+                try output.write(contentsOf:data)
+                offset += Int64(data.count)
+                progress(offset,limit)
+            }
+        }
+    }
+
+    private static func segmented(_ url:URL, hosts:Set<String>, limit:Int64, output:FileHandle, progress:@escaping @Sendable (Int64,Int64?) -> Void) async throws {
+        try await segmented(limit:limit,output:output,progress:progress) { bytes in
+            // A fresh direct session gets another chance to use the system's available routes.
+            do { return try await range(url,hosts:hosts,bytes:bytes,total:limit,retrySlow:true) }
+            catch is URLError {
+                try Task.checkCancellation()
+                return try await range(url,hosts:hosts,bytes:bytes,total:limit,retrySlow:false)
+            }
+        }
     }
 }
 
 private struct LinkDeskUpdate {
+    private actor LatestCache {
+        var entry:(current:String, value:LinkDeskUpdate?, expiry:ContinuousClock.Instant)?
+        func latest(current:String) async throws -> LinkDeskUpdate? {
+            if let entry, entry.current == current, entry.expiry > .now { return entry.value }
+            let value = try await LinkDeskUpdate.directLatest(current:current)
+            entry = (current,value,.now.advanced(by:.seconds(30)))
+            return value
+        }
+    }
+    private static let latestCache = LatestCache()
     struct ManualInstall {
         let image: URL
         let reason: String
@@ -838,6 +1094,7 @@ private struct LinkDeskUpdate {
         let browser_download_url: URL
         let size: Int64
         let digest: String?
+        let id: Int64?
     }
 
     static let homepage = URL(string:"https://github.com/xiemin2161/vr-linkdesk")!
@@ -852,11 +1109,12 @@ private struct LinkDeskUpdate {
     let size: Int64
     let digest: String
     var notes: String? = nil
-    var fullPackage: (url:URL, size:Int64, digest:String)?
+    var assetAPI:URL? = nil
+    var fullPackage: (url:URL, size:Int64, digest:String, assetAPI:URL?)?
     var isDelta: Bool { fullPackage != nil }
     var fullUpdate: Self {
         guard let fullPackage else { return self }
-        return Self(version:version,url:fullPackage.url,size:fullPackage.size,digest:fullPackage.digest,notes:notes)
+        return Self(version:version,url:fullPackage.url,size:fullPackage.size,digest:fullPackage.digest,notes:notes,assetAPI:fullPackage.assetAPI)
     }
 
     static func versionParts(_ value:String) -> [Int]? {
@@ -904,7 +1162,8 @@ private struct LinkDeskUpdate {
               digest.range(of:"\\Asha256:[0-9a-fA-F]{64}\\z",options:.regularExpression) != nil else {
             throw UpdateError("新版缺少可核验的 macOS 安装包或 SHA-256 校验值。")
         }
-        let full = Self(version:version,url:url,size:asset.size,digest:String(digest.dropFirst(7)).lowercased(),notes:displayNotes(release.body))
+        let full = Self(version:version,url:url,size:asset.size,digest:String(digest.dropFirst(7)).lowercased(),notes:displayNotes(release.body),
+                        assetAPI:converter ? nil : assetAPI(asset.id))
         guard !converter else { return full }
         let deltaName = "VR-LinkDesk-macOS-arm64-from-\(current)-to-\(version)-Delta.zip"
         let deltaURL = repository.appendingPathComponent("releases/download/\(release.tag_name)/\(deltaName)")
@@ -915,13 +1174,80 @@ private struct LinkDeskUpdate {
             return full
         }
         return Self(version:version,url:deltaURL,size:delta.size,digest:String(sha.dropFirst(7)).lowercased(),
-                    notes:full.notes,fullPackage:(full.url,full.size,full.digest))
+                    notes:full.notes,assetAPI:assetAPI(delta.id),fullPackage:(full.url,full.size,full.digest,full.assetAPI))
+    }
+
+    private static func assetAPI(_ id:Int64?) -> URL? {
+        guard let id, id > 0 else { return nil }
+        return URL(string:"https://api.github.com/repos/xiemin2161/vr-linkdesk/releases/assets/\(id)")
     }
 
     static func latest(current:String, converter:Bool = false) async throws -> Self? {
-        let url = converter ? URL(string:"https://api.github.com/repos/ovrport/app/releases/latest")! : endpoint
-        let data = try await UpdateTransfer.fetch(url,hosts:["api.github.com"],limit:2 * 1024 * 1024)
-        return try candidate(data,current:current,converter:converter)
+        if converter {
+            let url = URL(string:"https://api.github.com/repos/ovrport/app/releases/latest")!
+            let data = try await UpdateTransfer.fetch(url,hosts:["api.github.com"],limit:2 * 1024 * 1024)
+            return try candidate(data,current:current,converter:true)
+        }
+        return try await latestCache.latest(current:current)
+    }
+
+    private static func directLatest(current:String) async throws -> Self? {
+        guard versionParts(current) != nil else { throw UpdateError("当前版本无法用于检查更新。") }
+        let data:Data
+        do {
+            data = try await UpdateTransfer.fetch(endpoint,hosts:["api.github.com"],limit:2 * 1024 * 1024,direct:true)
+        } catch {
+            try Task.checkCancellation()
+            // GitHub's official release redirect and its published checksum file are the backup.
+            return try await fallbackLatest(current:current)
+        }
+        return try candidate(data,current:current)
+    }
+
+    static func releaseTag(_ url:URL) throws -> String {
+        let prefix = homepage.absoluteString + "/releases/tag/v"
+        let value = url.absoluteString
+        guard value.hasPrefix(prefix), versionParts(String(value.dropFirst(prefix.count))) != nil else {
+            throw UpdateError("GitHub 最新版本标签无效。")
+        }
+        return String(value.dropFirst(prefix.count))
+    }
+
+    static func publishedDigest(_ sums:Data, filename:String) throws -> String? {
+        guard let text = String(data:sums,encoding:.utf8) else { throw UpdateError("GitHub 校验文件格式无效。") }
+        let matches = text.components(separatedBy:.newlines).compactMap { line -> String? in
+            let fields = line.split(whereSeparator:\.isWhitespace)
+            guard fields.count == 2, fields[1] == filename else { return nil }
+            return String(fields[0]).lowercased()
+        }
+        guard matches.count <= 1 else { throw UpdateError("GitHub 校验文件存在重复附件。") }
+        guard let sha = matches.first else { return nil }
+        guard sha.range(of:"\\A[0-9a-f]{64}\\z",options:.regularExpression) != nil else {
+            throw UpdateError("GitHub 附件 SHA-256 校验值无效。")
+        }
+        return sha
+    }
+
+    private static func fallbackLatest(current:String) async throws -> Self? {
+        let redirect = try await UpdateTransfer.latestTagURL(homepage.appendingPathComponent("releases/latest"))
+        let version = try releaseTag(redirect)
+        guard let installed = versionParts(current), let latest = versionParts(version),
+              installed.lexicographicallyPrecedes(latest) else { return nil }
+        let base = homepage.appendingPathComponent("releases/download/v\(version)")
+        let sums = try await UpdateTransfer.fetch(base.appendingPathComponent("SHA256SUMS.txt"),hosts:assetHosts,limit:64 * 1024,direct:true)
+        let name = "VR-LinkDesk-macOS-arm64-\(version).dmg"
+        let url = base.appendingPathComponent(name)
+        guard let digest = try publishedDigest(sums,filename:name) else {
+            throw UpdateError("新版缺少可核验的 macOS 安装包或 SHA-256 校验值。")
+        }
+        let size = try await UpdateTransfer.assetSize(url,hosts:assetHosts,limit:512 * 1024 * 1024)
+        let full = Self(version:version,url:url,size:size,digest:digest)
+        let deltaName = "VR-LinkDesk-macOS-arm64-from-\(current)-to-\(version)-Delta.zip"
+        let deltaURL = base.appendingPathComponent(deltaName)
+        guard let deltaSHA = try? publishedDigest(sums,filename:deltaName),
+              let deltaSize = try? await UpdateTransfer.assetSize(deltaURL,hosts:assetHosts,limit:size-1) else { return full }
+        return Self(version:version,url:deltaURL,size:deltaSize,digest:deltaSHA,
+                    fullPackage:(full.url,full.size,full.digest,nil))
     }
 
     func validateImage(_ image:URL) throws {
@@ -1038,9 +1364,7 @@ private struct LinkDeskUpdate {
     }
 
     func download(in cache:URL, progress:@escaping @Sendable (Int64,Int64?) -> Void,
-                  fetch:@escaping @Sendable (URL,Set<String>,Int64,FileHandle,@escaping @Sendable (Int64,Int64?) -> Void) async throws -> Void = { url,hosts,limit,output,progress in
-                      _ = try await UpdateTransfer.fetch(url,hosts:hosts,limit:limit,output:output,progress:progress)
-                  }) async throws {
+                  fetch:(@Sendable (URL,Set<String>,Int64,FileHandle,@escaping @Sendable (Int64,Int64?) -> Void) async throws -> Void)? = nil) async throws {
         let files = FileManager.default
         try files.createDirectory(at:cache,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
         let partial = cache.appendingPathComponent(version + "-" + digest + ".part")
@@ -1062,7 +1386,8 @@ private struct LinkDeskUpdate {
             progress(offset,size)
             if offset < size {
                 do {
-                    try await fetch(url,Self.assetHosts,size,output,progress)
+                    if let fetch { try await fetch(url,Self.assetHosts,size,output,progress) }
+                    else { try await UpdateTransfer.download(url,alternate:assetAPI,hosts:Self.assetHosts,limit:size,output:output,progress:progress,retrySlow:attempt < 2) }
                     try output.synchronize()
                 } catch let error as URLError {
                     if attempt == 2 { throw error }

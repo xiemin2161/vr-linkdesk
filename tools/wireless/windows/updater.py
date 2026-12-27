@@ -1,29 +1,137 @@
 """Fetch and verify the official VR LinkDesk Windows installer."""
 from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from hashlib import sha256
-from http.client import HTTPException
+from http.client import HTTPException, HTTPSConnection
 import json
 import os
 from pathlib import Path
+from queue import Queue
 import re
+import socket
 import subprocess
-from tempfile import mkdtemp
+from tempfile import mkdtemp, TemporaryDirectory
+from threading import Event, Lock, Thread
 from time import monotonic
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPSHandler, HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 
 HOME_PAGE = "https://github.com/xiemin2161/vr-linkdesk"
 LATEST_RELEASE = "https://api.github.com/repos/xiemin2161/vr-linkdesk/releases/latest"
+LATEST_PAGE = HOME_PAGE + "/releases/latest"
 ASSET_HOSTS = frozenset({"release-assets.githubusercontent.com", "objects.githubusercontent.com"})
 MAX_METADATA = 1024 * 1024
 MAX_INSTALLER = 256 * 1024 * 1024
 SOCKET_TIMEOUT = 8
+CHECK_CACHE_SECONDS = 30
+SEGMENT_MIN_SIZE = 2 * 1024 * 1024
+SEGMENT_COUNT = 4
+SLOW_WINDOW = 8
+SLOW_BYTES_PER_SECOND = 64 * 1024
 VERSION = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
+_latest_cache = None
+_route_lock = Lock()
+_slow_routes = {}
 
 
 class UpdateError(RuntimeError):
     pass
+
+
+class SlowRoute(OSError):
+    pass
+
+
+def direct_addresses(host, port):
+    addresses = list(dict.fromkeys(socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM)))
+    if not addresses:
+        raise OSError("DNS returned no addresses")
+    # Interleave address families, keeping previously slow routes at the end of the race.
+    first_family = addresses[0][0]
+    primary = [address for address in addresses if address[0] == first_family]
+    alternate = [address for address in addresses if address[0] != first_family]
+    ordered = []
+    while primary or alternate:
+        for family in (primary, alternate):
+            if family:
+                ordered.append(family.pop(0))
+    now = monotonic()
+    with _route_lock:
+        for key, expires in list(_slow_routes.items()):
+            if expires <= now:
+                del _slow_routes[key]
+        ordered.sort(key=lambda address: (host, address[4][0]) in _slow_routes)
+    return ordered[:8]
+
+
+def mark_slow(route):
+    if route:
+        with _route_lock:
+            _slow_routes[route] = monotonic() + 60
+
+
+class DirectHTTPSConnection(HTTPSConnection):
+    def connect(self):
+        if self._tunnel_host:
+            raise OSError("Proxy connections are disabled")
+        addresses = direct_addresses(self.host, self.port)
+        result = Queue()
+        stop = Event()
+        winner_lock = Lock()
+        timeout = min(float(self.timeout), SOCKET_TIMEOUT)
+
+        def connect_address(address, delay):
+            if stop.wait(delay):
+                return
+            family, kind, proto, _, target = address
+            connection = None
+            try:
+                connection = socket.socket(family, kind, proto)
+                connection.settimeout(timeout)
+                connection.connect(target)
+                connection = self._context.wrap_socket(connection, server_hostname=self.host)
+                connection.settimeout(self.timeout)
+                with winner_lock:
+                    if not stop.is_set():
+                        stop.set()
+                        result.put((connection, (self.host, target[0]), None))
+                        connection = None
+            except OSError as error:
+                result.put((None, None, error))
+            finally:
+                if connection is not None:
+                    connection.close()
+
+        with _route_lock:
+            slow = [(self.host, address[4][0]) in _slow_routes for address in addresses]
+        for i, address in enumerate(addresses):
+            delay = i * 0.2 + (2 if slow[i] and not all(slow) else 0)
+            Thread(target=connect_address, args=(address, delay), daemon=True).start()
+        try:
+            for _ in addresses:
+                connection, route, error = result.get()
+                if connection is not None:
+                    self.sock, self.route = connection, route
+                    return
+            raise OSError("Unable to connect directly to GitHub") from error
+        finally:
+            stop.set()
+
+    def getresponse(self):
+        try:
+            response = super().getresponse()
+        except (OSError, HTTPException):
+            mark_slow(getattr(self, "route", None))
+            raise
+        response.update_route = self.route
+        return response
+
+
+class DirectHTTPSHandler(HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(DirectHTTPSConnection, req, context=self._context)
 
 
 @dataclass(frozen=True)
@@ -36,6 +144,7 @@ class Update:
     notes: str = ""
     incremental: bool = False
     full: "Update | None" = None
+    asset_api_url: str | None = None
 
 
 def extract_release_items(body):
@@ -79,34 +188,62 @@ def release_sections(current, available=None, path=None):
 
 
 class TrustedRedirect(HTTPRedirectHandler):
-    def __init__(self, hosts):
+    def __init__(self, hosts, release_tag=False):
         self.hosts = hosts
+        self.release_tag = release_tag
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         try:
             url = urlsplit(newurl)
             trusted = (url.scheme == "https" and url.hostname in self.hosts and url.port in (None, 443)
                        and url.username is None and url.password is None)
+            if self.release_tag:
+                trusted = trusted and release_page_tag(newurl) is not None and req.full_url == LATEST_PAGE
         except ValueError:
             trusted = False
         if not trusted:
             raise UpdateError("已阻止跳转到未经允许的更新地址。")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if req.get_method() == "HEAD":
+            redirected.method = "HEAD"
+        return redirected
 
 
-def response_chunks(response, limit, seconds):
+def direct_open(request, hosts=(), *, release_tag=False):
+    url = urlsplit(request.full_url)
+    if (url.scheme != "https" or url.hostname not in {"github.com", "api.github.com", *ASSET_HOSTS}
+            or url.port not in (None, 443) or url.username is not None or url.password is not None):
+        raise UpdateError("已阻止未经允许的更新地址。")
+    opener = build_opener(TrustedRedirect(hosts, release_tag), ProxyHandler({}), DirectHTTPSHandler())
+    return opener.open(request, timeout=SOCKET_TIMEOUT)
+
+
+def response_chunks(response, limit, seconds, *, fast=False):
     expires = monotonic() + seconds
+    window_start = monotonic()
+    window_bytes = 0
     received = 0
     while True:
         if monotonic() >= expires:
             raise UpdateError("更新下载超时，请重试。")
-        data = response.read1(min(128 * 1024, limit - received + 1))
+        try:
+            data = response.read1(min(128 * 1024, limit - received + 1))
+        except (OSError, HTTPException):
+            mark_slow(getattr(response, "update_route", None))
+            raise
         if not data:
             return
         received += len(data)
         if received > limit:
             raise UpdateError("更新文件超出允许大小。")
         yield data
+        window_bytes += len(data)
+        elapsed = monotonic() - window_start
+        if fast and received < limit and elapsed >= SLOW_WINDOW:
+            if window_bytes < SLOW_BYTES_PER_SECOND * elapsed:
+                mark_slow(getattr(response, "update_route", None))
+                raise SlowRoute("Slow update connection")
+            window_start, window_bytes = monotonic(), 0
 
 
 def select_update(release, current):
@@ -147,20 +284,94 @@ def validated_asset(release, version, name, full=None):
         raise UpdateError("Windows 安装包的发布大小无效。")
     if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
         raise UpdateError("正式发布未提供有效的 SHA-256 校验值。")
+    asset_id = asset.get("id")
+    api_url = (f"https://api.github.com/repos/xiemin2161/vr-linkdesk/releases/assets/{asset_id}"
+               if type(asset_id) is int and asset_id > 0 else None)
     return Update(version, name, url, size, digest[7:].lower(),
-                  release.get("body") if isinstance(release.get("body"), str) else "", full is not None, full)
+                  release.get("body") if isinstance(release.get("body"), str) else "", full is not None, full, api_url)
+
+
+def release_page_tag(address):
+    url = urlsplit(address)
+    prefix = "/xiemin2161/vr-linkdesk/releases/tag/v"
+    if (url.scheme == "https" and url.netloc == "github.com" and not url.query and not url.fragment
+            and url.path.startswith(prefix) and VERSION.fullmatch(url.path[len(prefix):])):
+        return "v" + url.path[len(prefix):]
+    return None
+
+
+def asset_length(url):
+    request = Request(url, headers={"User-Agent": "VR LinkDesk", "Accept-Encoding": "identity"}, method="HEAD")
+    with direct_open(request, ASSET_HOSTS) as response:
+        value = response.headers.get("Content-Length", "")
+        if (response.status != 200 or not re.fullmatch(r"[0-9]{1,10}", value)
+                or not 0 < int(value) <= MAX_INSTALLER
+                or response.headers.get("Content-Encoding", "identity").lower() != "identity"):
+            raise UpdateError("无法核实正式发布的安装包大小。")
+        return int(value)
+
+
+def fallback_update(current):
+    request = Request(LATEST_PAGE, headers={"User-Agent": "VR LinkDesk"}, method="HEAD")
+    with direct_open(request, ("github.com",), release_tag=True) as response:
+        tag = release_page_tag(response.geturl()) if response.status == 200 else None
+    if not tag:
+        raise UpdateError("无法核实 GitHub 最新正式版本标签。")
+    if tuple(map(int, tag[1:].split("."))) <= tuple(map(int, current.split("."))):
+        return None
+    base = f"{HOME_PAGE}/releases/download/{tag}"
+    request = Request(base + "/SHA256SUMS.txt", headers={"User-Agent": "VR LinkDesk", "Accept-Encoding": "identity"})
+    with direct_open(request, ASSET_HOSTS) as response:
+        if response.status != 200:
+            raise UpdateError("无法读取正式发布的 SHA-256 校验清单。")
+        checksums = b"".join(response_chunks(response, MAX_METADATA, 15)).decode("ascii")
+    digests = {}
+    for line in checksums.splitlines():
+        match = re.fullmatch(r"([0-9a-fA-F]{64})  ([A-Za-z0-9_.-]+)", line)
+        if not match or match[2] in digests:
+            raise UpdateError("正式发布的 SHA-256 校验清单无效。")
+        digests[match[2]] = match[1].lower()
+    version = tag[1:]
+    full_name = f"VR-LinkDesk-Windows-x64-{version}-Setup.exe"
+    delta_name = f"VR-LinkDesk-Windows-x64-from-{current}-to-{version}-Delta.exe"
+    assets = []
+    if full_name not in digests:
+        raise UpdateError("新版缺少 Windows 安装包的 SHA-256 校验值。")
+    for name in (full_name, delta_name):
+        if name in digests:
+            url = f"{base}/{name}"
+            try:
+                size = asset_length(url)
+            except (OSError, HTTPException, ValueError, UpdateError):
+                if name == delta_name:
+                    continue
+                raise
+            assets.append({"name": name, "state": "uploaded", "size": size,
+                           "digest": "sha256:" + digests[name], "browser_download_url": url})
+    return select_update({"tag_name": tag, "draft": False, "prerelease": False, "assets": assets}, current)
 
 
 def check_latest(current):
+    global _latest_cache
+    if not VERSION.fullmatch(current):
+        raise UpdateError("无法识别版本信息。")
+    if _latest_cache and _latest_cache[0] == current and monotonic() < _latest_cache[1]:
+        return _latest_cache[2]
     request = Request(LATEST_RELEASE, headers={"Accept": "application/vnd.github+json",
                                               "X-GitHub-Api-Version": "2022-11-28",
                                               "User-Agent": "VR LinkDesk"})
     try:
-        with build_opener(TrustedRedirect(())).open(request, timeout=SOCKET_TIMEOUT) as response:
+        with direct_open(request) as response:
             release = json.loads(b"".join(response_chunks(response, MAX_METADATA, 15)))
-    except (OSError, HTTPException, ValueError, RecursionError) as error:
-        raise UpdateError("暂时无法读取 GitHub 正式发布信息，请稍后重试。") from error
-    return select_update(release, current)
+    except (OSError, HTTPException, ValueError, RecursionError, UpdateError):
+        try:
+            available = fallback_update(current)
+        except (OSError, HTTPException, ValueError, RecursionError, UpdateError) as error:
+            raise UpdateError("暂时无法读取 GitHub 正式发布信息，请稍后重试。") from error
+    else:
+        available = select_update(release, current)
+    _latest_cache = (current, monotonic() + CHECK_CACHE_SECONDS, available)
+    return available
 
 
 def update_cache():
@@ -179,6 +390,136 @@ def verified_installer(path, update):
         while block := source.read(1024 * 1024):
             digest.update(block)
     return digest.hexdigest() == update.digest
+
+
+def asset_request(update, url, byte_range=None):
+    headers = {"User-Agent": "VR LinkDesk", "Accept-Encoding": "identity"}
+    if url == update.asset_api_url:
+        headers["Accept"] = "application/octet-stream"
+    if byte_range:
+        headers["Range"] = byte_range
+    return Request(url, headers=headers)
+
+
+def open_asset(update, url, byte_range=None):
+    try:
+        response = direct_open(asset_request(update, url, byte_range), ASSET_HOSTS)
+    except (OSError, HTTPException):
+        if not update.asset_api_url or url != update.url:
+            raise
+        url = update.asset_api_url
+        response = direct_open(asset_request(update, url, byte_range), ASSET_HOSTS)
+    return response, getattr(response, "geturl", lambda: url)()
+
+
+def matches_range(response, start, end, total):
+    headers = getattr(response, "headers", {})
+    length = headers.get("Content-Length")
+    return (response.status == 206 and headers.get("Content-Range") == f"bytes {start}-{end}/{total}"
+            and (length is None or length == str(end - start + 1))
+            and headers.get("Content-Encoding", "identity").lower() == "identity")
+
+
+def download_parallel(update, output, offset, cache, progress):
+    remaining = update.size - offset
+    url = update.url
+    if remaining < SEGMENT_MIN_SIZE * 2:
+        return url
+    try:
+        probe, url = open_asset(update, url, f"bytes={offset}-{offset}")
+        with probe:
+            if not matches_range(probe, offset, offset, update.size):
+                return url
+    except (OSError, HTTPException):
+        return url
+
+    count = min(SEGMENT_COUNT, remaining // SEGMENT_MIN_SIZE)
+    boundaries = [offset + remaining * index // count for index in range(count + 1)]
+    progress_lock = Lock()
+    received = [0] * count
+    if progress:
+        progress(offset, update.size)
+
+    with TemporaryDirectory(prefix="ranges-", dir=cache) as directory:
+        paths = [Path(directory) / str(index) for index in range(count)]
+
+        def fetch_range(index):
+            start, end = boundaries[index], boundaries[index + 1] - 1
+            address = url
+            # The first range is already contiguous and can be resumed after a process exit.
+            base = offset if index == 0 else 0
+            with (nullcontext(output) if index == 0 else paths[index].open("wb")) as segment:
+                for attempt in range(3):
+                    position = start + segment.tell() - base
+                    if position > end:
+                        return
+                    try:
+                        response, address = open_asset(update, address, f"bytes={position}-{end}")
+                        with response:
+                            if not matches_range(response, position, end, update.size):
+                                return
+                            for data in response_chunks(response, end - position + 1, 900, fast=True):
+                                segment.write(data)
+                                if index == 0:
+                                    segment.flush()
+                                if progress:
+                                    with progress_lock:
+                                        received[index] += len(data)
+                                        progress(offset + sum(received), update.size)
+                        if start + segment.tell() - base > end:
+                            return
+                    except (OSError, HTTPException):
+                        if attempt == 2:
+                            return
+                        if update.asset_api_url and address == update.url:
+                            address = update.asset_api_url
+
+        with ThreadPoolExecutor(max_workers=count) as executor:
+            futures = [executor.submit(fetch_range, index) for index in range(count)]
+            for index, future in enumerate(futures):
+                try:
+                    future.result()
+                except (OSError, HTTPException, UpdateError):
+                    pass
+                # Retain only the contiguous prefix so an ordinary Range can finish the download.
+                if index and paths[index].is_file() and output.tell() == boundaries[index]:
+                    with paths[index].open("rb") as segment:
+                        while block := segment.read(128 * 1024):
+                            output.write(block)
+                    output.flush()
+    if progress:
+        progress(output.tell(), update.size)
+    return url
+
+
+def download_single(update, output, url, progress):
+    for attempt in range(3):
+        offset = output.seek(0, 2)
+        if offset == update.size:
+            return
+        try:
+            response, url = open_asset(update, url, f"bytes={offset}-" if offset else None)
+            with response:
+                if response.status == 200:
+                    if getattr(response, "headers", {}).get("Content-Encoding", "identity").lower() != "identity":
+                        raise UpdateError("服务器返回的更新文件编码无效。")
+                    output.truncate(0)
+                    offset = output.seek(0)
+                elif not (offset and matches_range(response, offset, update.size - 1, update.size)):
+                    raise UpdateError("服务器返回的续传位置不匹配，已停止写入。")
+                if progress:
+                    progress(offset, update.size)
+                for data in response_chunks(response, update.size - offset, 3600, fast=attempt < 2):
+                    output.write(data)
+                    output.flush()
+                    if progress:
+                        progress(output.tell(), update.size)
+            return
+        except (OSError, HTTPException):
+            if attempt == 2:
+                raise
+            if update.asset_api_url and (url == update.url or attempt == 1):
+                url = update.asset_api_url
 
 
 def download(update, *, progress=None):
@@ -202,24 +543,9 @@ def download(update, *, progress=None):
                 output.truncate(0)
                 offset = output.seek(0)
             if offset < update.size:
-                request = Request(update.url, headers={"User-Agent": "VR LinkDesk", "Accept-Encoding": "identity"})
-                if offset:
-                    request.add_header("Range", f"bytes={offset}-")
-                with build_opener(TrustedRedirect(ASSET_HOSTS)).open(request, timeout=60) as response:
-                    if response.status == 200:
-                        output.truncate(0)
-                        offset = output.seek(0)
-                    elif not (response.status == 206 and offset and
-                              response.headers.get("Content-Range") == f"bytes {offset}-{update.size-1}/{update.size}"):
-                        raise UpdateError("服务器返回的续传位置不匹配，已停止写入。")
-                    if progress:
-                        progress(offset, update.size)
-                    for data in response_chunks(response, update.size - offset, 3600):
-                        output.write(data)
-                        output.flush()
-                        if progress:
-                            progress(output.tell(), update.size)
-                    os.fsync(output.fileno())
+                url = download_parallel(update, output, offset, cache, progress)
+                download_single(update, output, url, progress)
+                os.fsync(output.fileno())
             if output.tell() != update.size:
                 raise UpdateError("下载中断，已保留进度，请再次点击更新。")
             if progress:
