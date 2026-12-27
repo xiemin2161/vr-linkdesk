@@ -12,7 +12,6 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
-from threading import Event
 
 import direct_link
 
@@ -212,49 +211,15 @@ class DirectLinkTests(unittest.TestCase):
         self.assertEqual(self.bridge.status(), {"online": False, "folder": "", "canDelete": False})
         self.assertEqual(self.bridge.list(), [])
 
-    def test_awake_is_authenticated_and_accepts_only_an_action(self):
-        reply = {"supported": True, "enabled": True, "message": "已开启测试常亮。"}
-        with patch.object(self.bridge, "awake_action", return_value=reply) as awake:
-            self.assertEqual(self.request("POST", "/v1/awake", {"action": "on"}, token="c" * 64)[0], 401)
-            self.assertEqual(self.request("GET", "/v1/awake")[0], 404)
-            for invalid in ({}, {"action": "invalid"}, {"action": []}, {"action": "on", "token": FILE_ID}):
-                self.assertEqual(self.request("POST", "/v1/awake", invalid)[0], 400)
-            self.assertEqual(self.request("POST", "/v1/awake", {"action": "on", "extra": "x" * 256})[0], 413)
-            awake.assert_not_called()
-            for action in ("status", "on", "off"):
-                status, body = self.request("POST", "/v1/awake", {"action": action})
-                self.assertEqual((status, json.loads(body)), (200, reply))
-                awake.assert_called_with(action)
-        self.assertEqual(self.request("POST", "/v1/awake", {"action": "status"})[0], 503)
-
-    def test_update_handoff_keeps_poll_and_read_only_awake_but_blocks_writes(self):
-        with patch.object(self.bridge, "awake_action", return_value={"supported": True, "enabled": False, "message": ""}) as action:
-            self.assertTrue(self.bridge.work_gate.begin())
-            self.assertIsNone(self.poll())
-            self.assertEqual(self.request("POST", "/v1/awake", {"action": "status"})[0], 200)
-            self.assertEqual(self.request("POST", "/v1/awake", {"action": "on"})[0], 409)
-            action.assert_called_once_with("status")
-            self.bridge.work_gate.end()
-            self.assertEqual(self.request("POST", "/v1/awake", {"action": "on"})[0], 200)
-
-    def test_parallel_awake_requests_do_not_overlap_or_block_file_polling(self):
-        entered, release = Event(), Event()
-
-        def awake(action):
-            entered.set()
-            if not release.wait(3):
-                raise RuntimeError("Test request did not finish")
-            return {"supported": True, "enabled": action == "on", "message": ""}
-
-        self.bridge.awake_action = awake
-        first = self.jobs.submit(self.request, "POST", "/v1/awake", {"action": "on"})
+    def test_paired_headset_cannot_set_or_read_desktop_awake_control(self):
+        for action in ("status", "on", "off"):
+            self.assertEqual(self.request("POST", "/v1/awake", {"action": action})[0], 404)
+        self.assertFalse(hasattr(self.bridge, "awake_action"))
+        self.assertTrue(self.bridge.work_gate.begin())
         try:
-            self.assertTrue(entered.wait(3))
-            self.assertEqual(self.request("POST", "/v1/awake", {"action": "off"})[0], 409)
             self.assertIsNone(self.poll())
         finally:
-            release.set()
-        self.assertEqual(first.result(3)[0], 200)
+            self.bridge.work_gate.end()
 
     def test_send_waits_for_companion_to_confirm_after_downloading(self):
         self.assertIsNone(self.poll())

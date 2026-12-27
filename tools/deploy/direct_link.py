@@ -192,9 +192,8 @@ class Bridge:
         self.cert_path, self.key_path = cert_path, key_path
         self.changed = Condition()
         self.lifecycle = Lock()
-        self.awake_lock = Lock()
+        self.disconnect_lock = Lock()
         self.work_gate = UpdateGate()
-        self.awake_action = None
         self.headset_log_sink = None
         self.disconnect_action = None
         self.revoke_action = None
@@ -226,7 +225,7 @@ class Bridge:
             thread.start()
 
     def stop(self):
-        with self.lifecycle, self.awake_lock:
+        with self.lifecycle, self.disconnect_lock:
             with self.changed:
                 server, thread = self.server, self.thread
                 self.server = self.thread = None
@@ -246,28 +245,11 @@ class Bridge:
                 server.server_close()
                 thread.join()
 
-    def awake(self, server, action):
-        writing = action != "status"
-        if writing and not self.work_gate.enter():
-            raise ProtocolError(409, "电脑正在准备更新，请稍后重试。")
-        try:
-            if not self.awake_lock.acquire(blocking=False):
-                raise ProtocolError(409, "正在读取或设置头显状态，请稍后重试。")
-            try:
-                if self.server is not server or self.awake_action is None:
-                    raise ProtocolError(503, "当前直连服务无法设置头显常亮。")
-                return self.awake_action(action)
-            finally:
-                self.awake_lock.release()
-        finally:
-            if writing:
-                self.work_gate.leave()
-
     def disconnect_wifi(self, server):
         if not self.work_gate.enter():
             raise ProtocolError(409, "电脑正在准备更新，请稍后重试。")
         try:
-            with self.awake_lock:
+            with self.disconnect_lock:
                 if self.server is not server or self.disconnect_action is None:
                     raise ProtocolError(503, "当前直连服务无法断开无线连接。")
                 return self.disconnect_action()
@@ -553,13 +535,6 @@ class Handler(BaseHTTPRequestHandler):
                            "computerName": self.bridge.computer_name,
                            "computerSystem": {"darwin": "macOS", "win32": "Windows"}.get(sys.platform, "")})
 
-    def awake(self):
-        document = self.read_json(256)
-        action = document.get("action")
-        if set(document) != {"action"} or action not in ("status", "on", "off"):
-            raise ProtocolError(400, "请选择有效的测试状态。")
-        self.respond(200, self.bridge.awake(self.server, action))
-
     def disconnect_wifi(self):
         if self.read_json(256):
             raise ProtocolError(400, "请求必须为空对象。")
@@ -697,9 +672,6 @@ class Handler(BaseHTTPRequestHandler):
                 raise ProtocolError(401, "头显已撤销本机配对。")
             if self.command == "POST" and self.path == "/v1/poll":
                 self.poll()
-                return
-            if self.command == "POST" and self.path == "/v1/awake":
-                self.awake()
                 return
             if self.command == "POST" and self.path == "/v1/disconnect-wifi":
                 self.disconnect_wifi()

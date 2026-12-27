@@ -302,46 +302,6 @@ class PairingTests(unittest.TestCase):
         with patch.object(d.w, "companion_command", side_effect=OSError("offline")):
             self.assertFalse(d.w.companion_sleeping("192.168.1.9:37435", 3333))
 
-    def test_awake_callback_requires_confirmed_current_peer_and_bound_headset(self):
-        token = "a" * 64
-        with patch.object(d, "CONFIG") as config, patch.object(d, "Bridge") as bridge, \
-             patch.object(d, "identity", return_value=("cert", "key", "pin")), \
-             patch.object(d.w, "computer_name", return_value="电脑"):
-            config.is_file.return_value = False
-            session = d.Session()
-            peer = {"headsetToken": token, "host": "192.168.1.2", "token": "b" * 64}
-            session.start(peer)
-            awake = bridge.return_value.awake_action
-            with patch.object(d.desk, "test_awake", return_value={"supported": True, "enabled": False, "message": ""}) as run:
-                session.pending = peer
-                with self.assertRaises(d.ProtocolError) as pending:
-                    awake("status")
-                self.assertEqual(pending.exception.status, 403)
-                session.pending = None
-                session.peer = dict(peer)
-                with self.assertRaises(d.ProtocolError) as replaced:
-                    awake("on")
-                self.assertEqual(replaced.exception.status, 403)
-                session.peer = peer
-                del peer["headsetToken"]
-                with self.assertRaises(d.ProtocolError) as legacy:
-                    awake("on")
-                self.assertEqual(legacy.exception.status, 403)
-                run.assert_not_called()
-                peer["headsetToken"] = token
-                self.assertEqual(awake("off"), run.return_value)
-                run.assert_called_once_with(token, "off")
-            with patch.object(d.w, "run", return_value=("c" * 64, "PICO", 5037, "other")), \
-                 patch.object(d.desk.subprocess, "Popen") as command:
-                with self.assertRaises(d.ProtocolError) as wrong_headset:
-                    awake("on")
-                self.assertEqual(wrong_headset.exception.status, 409)
-                command.assert_not_called()
-            session.close()
-            with self.assertRaises(d.ProtocolError) as stopped:
-                awake("on")
-            self.assertEqual(stopped.exception.status, 403)
-
     def test_delete_uses_shared_id_without_a_local_path(self):
         with patch.object(d, "CONFIG") as config, patch.object(d, "Bridge") as bridge:
             config.is_file.return_value = False

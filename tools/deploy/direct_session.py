@@ -18,7 +18,6 @@ ROOT = Path(__file__).resolve().parent
 if __name__ == "__main__":
     sys.path.insert(0, str(ROOT))
 import wireless as w
-import desk
 import task_events as events
 from direct_link import Bridge, HEADSET_WIRELESS_FIELDS, HEX_ID, ProtocolError, UpdateGate
 
@@ -163,7 +162,6 @@ class Session:
         bridge.require_single_pairing = True
         bridge.work_gate = self.work_gate
         bridge.computer_name = w.computer_name()
-        bridge.awake_action = lambda action: self.awake(peer, bridge, action)
         bridge.headset_log_sink = lambda lines: self.receive_headset_logs(peer, bridge, lines)
         bridge.stop_receipt = lambda stamp: w.acknowledge_wireless_stop(peer, stamp) if (
             self.peer is peer and self.bridge is bridge and not self.pending and not self.pairing_was_revoked()) else None
@@ -275,19 +273,6 @@ class Session:
                     self.pairing_hint = ""
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
             pass
-
-    def awake(self, peer, bridge, action):
-        if self.pending or self.peer is not peer or self.bridge is not bridge or self.pairing_was_revoked():
-            raise ProtocolError(403, "请先在头显中确认配对。")
-        token = peer.get("headsetToken")
-        if not isinstance(token, str) or not HEX_ID.fullmatch(token):
-            raise ProtocolError(403, "请通过 USB 重新配对以核验头显身份。")
-        try:
-            return desk.test_awake(token, action)
-        except RuntimeError as exc:
-            raise ProtocolError(409, str(exc)) from exc
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            raise ProtocolError(503, "头显状态操作失败，请检查调试连接。") from exc
 
     def disconnect_wifi(self, peer, bridge):
         if self.pending or self.peer is not peer or self.bridge is not bridge or self.pairing_was_revoked():

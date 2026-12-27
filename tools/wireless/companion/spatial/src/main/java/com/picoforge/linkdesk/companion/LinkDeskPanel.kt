@@ -159,23 +159,6 @@ internal fun LinkDeskPanel(
                             SwitchTrack(state.automatic, back, front)
                         }
                     }
-                    val awake = app.awakeEnabled
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        DeviceGlyph(R.drawable.connection_awake)
-                        Label("保持头显唤醒", 15, Ink)
-                        HelpButton("保持头显唤醒") {
-                            app.explain("保持头显唤醒", "请连接已配对的电脑并开启 USB 或 Wi-Fi 调试。开启后摘下头显也不会自动息屏，关闭后恢复原时间。断开电脑不会自动关闭，请在测试结束后关闭。")
-                        }
-                        Spacer(Modifier.weight(1f))
-                        if (!app.awakeKnown) Label("待确认", 13, Secondary)
-                        LiftedControl(Modifier.size(48.dp).semantics {
-                            contentDescription = "保持头显唤醒"
-                            stateDescription = if (!app.awakeKnown) "待确认" else if (awake) "已开启" else "已关闭"
-                        }, !app.awakeBusy, awake, onClick = app::toggleAwake) { back, front ->
-                            SwitchTrack(awake, back, front)
-                        }
-                    }
                     HomeRule()
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Section("已配对电脑", R.drawable.line_computer, compact = true)

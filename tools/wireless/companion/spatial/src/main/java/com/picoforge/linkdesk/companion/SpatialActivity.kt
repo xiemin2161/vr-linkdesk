@@ -25,8 +25,6 @@ class SpatialActivity : SpatialLaunchActivity() {
     // Report the displayed computer status without exposing names, addresses or pairing data.
     override fun dump(prefix: String, fd: java.io.FileDescriptor?, writer: java.io.PrintWriter, args: Array<out String>?) {
         super.dump(prefix, fd, writer, args)
-        val awake = panel.awakeEnabled
-        writer.println("$prefix LinkDesk awakeKnown=${panel.awakeKnown} awakeEnabled=$awake awakeBusy=${panel.awakeBusy}")
         panel.state.computer?.let { row ->
             writer.println("$prefix LinkDesk row=0 wifi=${row.wireless} assistant=${row.status} named=${row.name.isNotBlank()} custom=${row.custom} system=${row.system} usb=${row.usb}")
         }
@@ -70,7 +68,6 @@ class SpatialActivity : SpatialLaunchActivity() {
         else panel.changeWireless { Wireless.resume(this) }
         DirectJob.resume(this)
         WirelessKeepOnJob.start(this)
-        panel.setAwakePolling(true)
         handler.removeCallbacks(refresh)
         handler.post(refresh)
     }
@@ -86,7 +83,6 @@ class SpatialActivity : SpatialLaunchActivity() {
     override fun onPause() {
         Wireless.unwatch(wirelessServiceChanged)
         handler.removeCallbacks(refresh)
-        panel.setAwakePolling(false)
         panel.install = null
         panel.detachUpdate()
         panel.installUpdate = null
@@ -104,165 +100,11 @@ internal data class UpdateState(
 )
 
 class SpatialApplication : Application() {
-    private data class AwakeContact(val peer: Pairing, val network: Network)
-    private data class AwakeResult(val contact: AwakeContact, val enabled: Boolean, val message: String)
-
-    private var remoteAwake by mutableStateOf<Boolean?>(null)
-    internal val awakeKnown get() = remoteAwake != null
-    internal val awakeEnabled get() = remoteAwake == true
-    private var requestedAwake: Boolean? = null
-    private var awakeValidUntil = 0L
-    internal var awakeBusy by mutableStateOf(false)
-        private set
-    private var awakeContact: AwakeContact? = null
-    private var awakePolling = false
-    private var readingAwake = false
-    private var awakeRetryAt = 0L
-    @Volatile private var awakeGeneration = 0
-    private var awakeKey: Pair<String, Boolean>? = null
     private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
     private var disconnectingWifi: Pairing? = null
 
-    internal fun setAwakePolling(active: Boolean) {
-        if (awakePolling == active) return
-        awakePolling = active
-        requestedAwake = null
-        ++awakeGeneration
-        awakeKey = null
-        awakeRetryAt = 0L
-        awakeContact = null
-        remoteAwake = null
-    }
-
     private fun isWifi(network: Network): Boolean =
         connectivity?.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-
-    private fun contactAvailable(contact: AwakeContact): Boolean =
-        isWifi(contact.network) && contact.peer.isBound(this) && contact.peer.status(this) == "已连接"
-
-    private fun refreshAwake() {
-        if (!awakePolling) return
-        if (awakeContact?.let(::contactAvailable) == false) {
-            awakeContact = null
-            remoteAwake = null
-            awakeKey = null
-        }
-        if (readingAwake || awakeBusy) return
-        if (android.os.SystemClock.elapsedRealtime() < awakeRetryAt) return
-        val network = connectivity?.activeNetwork?.takeIf(::isWifi)
-            ?: connectivity?.allNetworks?.firstOrNull(::isWifi)
-        val computer = state.computer
-        if (network == null || computer == null || computer.status != "已连接") {
-            awakeContact = null
-            remoteAwake = null
-            awakeKey = null
-            return
-        }
-        val key = WirelessHeartbeat.awakeRevision to computer.wireless
-        if (awakeKey == key && android.os.SystemClock.elapsedRealtime() < awakeValidUntil) return
-        awakeKey = key
-        requestAwake("status", AwakeContact(computer.peer, network))
-    }
-
-    // Android screen locks do not override the PICO wear sensor. Only the
-    // paired desktop can apply and read back the system timeout policy.
-    internal fun toggleAwake() {
-        if (!awakePolling || awakeBusy) return
-        val contact = awakeContact?.takeIf(::contactAvailable)
-        if (readingAwake || contact == null || !awakeKnown) {
-            val desired = !awakeEnabled
-            awakeRetryAt = 0L
-            if (!readingAwake) awakeKey = null
-            refreshAwake()
-            requestedAwake = desired.takeIf { readingAwake }
-            showNotice(if (readingAwake) "正在核对头显息屏设置。"
-                else "请先连接已配对的电脑，并开启 USB 或 Wi-Fi 调试。")
-            return
-        }
-        changeAwake(contact, !awakeEnabled)
-    }
-
-    private fun changeAwake(contact: AwakeContact, enable: Boolean) {
-        record(if (enable) AWAKE_ENABLE else AWAKE_DISABLE, REQUESTED)
-        requestAwake(if (enable) "on" else "off", contact)
-    }
-
-    private fun requestAwake(action: String, contact: AwakeContact) {
-        val writing = action != "status"
-        if (writing) {
-            ++awakeGeneration
-            awakeBusy = true
-            showNotice(if (action == "off") "正在恢复息屏时间，系统可能打开显示设置，请稍候。" else "正在开启保持头显唤醒。")
-        } else readingAwake = true
-        val generation = awakeGeneration
-        Thread({
-            var failure = ""
-            val result = if (awakeGeneration != generation || !contactAvailable(contact)) null
-            else runCatching { exchangeAwake(contact, action) }.onFailure {
-                failure = (it as? IllegalStateException)?.message.orEmpty()
-            }.getOrNull()
-            handler.post {
-                if (writing) {
-                    awakeBusy = false
-                    record(if (action == "off") AWAKE_DISABLE else AWAKE_ENABLE,
-                        if (result?.enabled == (action == "on")) COMPLETED else FAILED)
-                } else readingAwake = false
-                if (generation == awakeGeneration && awakePolling) {
-                    val current = result?.takeIf { contactAvailable(it.contact) }
-                    awakeContact = current?.contact
-                    remoteAwake = current?.enabled
-                    if (current == null) {
-                        awakeKey = null
-                        awakeRetryAt = android.os.SystemClock.elapsedRealtime() + 10_000
-                    } else {
-                        awakeRetryAt = 0L
-                        awakeValidUntil = android.os.SystemClock.elapsedRealtime() + 60_000
-                    }
-                    val desired = requestedAwake
-                    if (!writing && desired != null) {
-                        requestedAwake = null
-                        when {
-                            current == null -> showNotice(failure.ifBlank { "无法核对息屏设置，请检查电脑端调试连接。" })
-                            current.enabled == desired -> showNotice(if (desired) "保持头显唤醒已开启。" else "保持头显唤醒已关闭。")
-                            else -> changeAwake(current.contact, desired)
-                        }
-                    }
-                    if (writing) {
-                        showNotice(when {
-                            current == null || current.enabled != (action == "on") ->
-                                failure.ifBlank { "未能确认头显唤醒状态，请等待状态刷新后重试。" }
-                            current.message.isNotBlank() -> current.message
-                            current.enabled -> "已开启保持头显唤醒。"
-                            else -> "已关闭保持头显唤醒。"
-                        })
-                    }
-                }
-                refreshAwake()
-            }
-        }, "linkdesk-headset-awake").start()
-    }
-
-    private fun exchangeAwake(contact: AwakeContact, action: String): AwakeResult? {
-        val pinned = PinnedConnection(contact.peer, contact.network)
-        val response = pinned.post("/v1/awake", JSONObject().put("action", action), 2500,
-            if (action == "status") 20_000 else 75_000)
-        try {
-            if (response.responseCode != 200) {
-                val reader = response.errorStream?.bufferedReader()
-                val chars = CharArray(512)
-                val count = reader?.use { it.read(chars) } ?: -1
-                val error = if (count > 0) runCatching { JSONObject(String(chars, 0, count)).optString("error") }.getOrNull().orEmpty() else ""
-                throw IllegalStateException(error.take(120).ifBlank { "无法读取头显唤醒状态，请检查电脑连接。" })
-            }
-            val data = TransferSession.readJson(response)
-            if (data.get("supported") != true) throw IllegalStateException(data.optString("message").take(120).ifBlank { "当前头显不支持此唤醒操作。" })
-            val enabled = data.get("enabled") as? Boolean ?: return null
-            val message = (data.opt("message") as? String).orEmpty().trim().take(120)
-            return AwakeResult(contact, enabled, message)
-        } finally {
-            pinned.finish(response)
-        }
-    }
 
     internal var install: ((TransferFolder.Entry) -> Unit)? = null
     internal var installUpdate: (() -> Unit)? = null
@@ -674,7 +516,6 @@ class SpatialApplication : Application() {
         if (wasWaiting && !flow.waiting && flow.completionNotice.isNotEmpty()) {
             showNotice(flow.completionNotice)
         }
-        refreshAwake()
     }
 
     internal fun changeWireless(message: String? = null, action: () -> Unit) {

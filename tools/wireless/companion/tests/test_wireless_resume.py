@@ -703,17 +703,12 @@ public class WirelessResumeTest {
 
 
 class WirelessResumeTest(unittest.TestCase):
-    def test_awake_switch_requires_confirmed_pico_policy(self):
+    def test_headset_has_no_awake_control_or_requests(self):
         src = HERE.parent / "spatial/src/main/java/com/picoforge/linkdesk/companion"
         panel = (src / "LinkDeskPanel.kt").read_text()
         activity = (src / "SpatialActivity.kt").read_text()
-        self.assertIn("!app.awakeBusy, awake, onClick = app::toggleAwake", panel)
-        self.assertNotIn("awake != null &&", panel)
-        self.assertNotIn("SCREEN_BRIGHT_WAKE_LOCK", activity)
-        self.assertIn("val awakeEnabled get() = remoteAwake == true", activity)
-        self.assertIn("requestedAwake = desired.takeIf { readingAwake }", activity)
-        self.assertIn("else -> changeAwake(current.contact, desired)", activity)
-        self.assertIn('if (!app.awakeKnown) Label("待确认"', panel)
+        for obsolete in ("保持头显唤醒", "toggleAwake", "/v1/awake", "refreshAwake", "SCREEN_BRIGHT_WAKE_LOCK"):
+            self.assertNotIn(obsolete, panel + activity)
 
     def test_poll_reports_independent_preference_and_actual_state(self):
         poll = (HERE.parent / "src/com/picoforge/linkdesk/companion/TransferSession.java").read_text()
@@ -764,18 +759,17 @@ class WirelessResumeTest(unittest.TestCase):
         self.assertIn("val canSetAutomatic = flow.supported", panel)
         self.assertLess(panel.index("Label(WirelessSettings.brief(flow)"), panel.index("ActionButton(flow.actionLabel"))
         self.assertLess(panel.index("ActionButton(flow.actionLabel"), panel.index("SwitchTrack(state.automatic"))
-        awake = panel.index("val awake = app.awakeEnabled")
-        self.assertIn('DeviceGlyph(R.drawable.line_power)', panel[:awake])
-        self.assertIn('DeviceGlyph(R.drawable.connection_wifi)', panel[:awake])
+        paired = panel.index('Section("已配对电脑"')
+        self.assertIn('DeviceGlyph(R.drawable.line_power)', panel[:paired])
+        self.assertIn('DeviceGlyph(R.drawable.connection_wifi)', panel[:paired])
         self.assertIn('Label(WirelessSettings.brief(flow), 15, Ink', panel)
         for title, topic in [("无线调试", "无线调试"), ("连上 Wi-Fi 时自动开启无线调试", "自动开启无线调试"),
-                             ("保持头显唤醒", "保持头显唤醒"),
                              ("VR LinkDesk 文件夹", "VR LinkDesk 文件夹")]:
             line = panel.index('"' + title + '"')
             help_button = panel.index('HelpButton("' + topic + '"', line)
             self.assertNotIn("weight(1f)", panel[line:help_button])
-        self.assertLess(panel.index("SwitchTrack(state.automatic"), awake)
-        for topic in ("自动开启无线调试", "保持头显唤醒", "无线调试", "VR LinkDesk 文件夹"):
+        self.assertLess(panel.index("SwitchTrack(state.automatic"), paired)
+        for topic in ("自动开启无线调试", "无线调试", "VR LinkDesk 文件夹"):
             self.assertIn(f'HelpButton("{topic}")', panel)
         self.assertIn('ActionButton("知道了", action = close)', panel)
         self.assertIn('detail.get(), "知道了", null, null', ordinary)
