@@ -134,6 +134,7 @@ private final class CaptureState: ObservableObject {
     @Published var shooting = false
     @Published var session: String?
     @Published var stopping = false
+    var stopInFlight = false
     @Published var owner: String?
 
 }
@@ -683,25 +684,30 @@ struct CaptureSection: View {
     }
 
     private func record(quality:String? = nil) {
-        guard let target, target == model.link.target, model.ready, !state.cleaning else { return }
-        if let session = state.session {
-            guard state.owner == target, !state.stopping else { return }
-            state.stopping = true
-            perform(["recording",target,session,"stop"]) { ok in
-                if !ok && state.session == session { state.stopping = false }
-            }
-        } else {
-            let id = UUID().uuidString.lowercased().replacingOccurrences(of:"-",with:"")
-            state.session = id
-            state.owner = target
-            model.toast("正在启动头显" + (quality.map { " " + $0 + " " } ?? "") + "录制，最长 3 分钟。",info:true)
-            perform(["recording",target,id,"start"] + (quality.map { [$0] } ?? [])) { ok in
-                state.session = nil
-                state.owner = nil
-                state.stopping = false
-                reload()
-                if ok { model.toast("录制已保存到本机") }
-            }
+        guard let target, target == model.link.target, model.ready, !state.cleaning,
+              state.session == nil, !state.stopping else { return }
+        let id = UUID().uuidString.lowercased().replacingOccurrences(of:"-",with:"")
+        state.session = id
+        state.owner = target
+        model.toast("正在启动头显" + (quality.map { " " + $0 + " " } ?? "") + "录制，最长 3 分钟。",info:true)
+        perform(["recording",target,id,"start"] + (quality.map { [$0] } ?? [])) { ok in
+            guard state.session == id else { return }
+            state.session = nil
+            state.owner = nil
+            if !state.stopInFlight { state.stopping = false }
+            reload()
+            if ok { model.toast("录制已保存到本机") }
+        }
+    }
+
+    private func stopRecording() {
+        guard let target, target == model.link.target, model.ready, let session = state.session,
+              state.owner == target, !state.stopping else { return }
+        state.stopping = true
+        state.stopInFlight = true
+        perform(["recording",target,session,"stop"]) { ok in
+            state.stopInFlight = false
+            if state.session == nil || !ok { state.stopping = false }
         }
     }
 
@@ -712,31 +718,16 @@ struct CaptureSection: View {
                 Group {
                     DeskAction(state.shooting ? "截图中…" : "一键截图",icon:"camera",prominent:true,action:shoot)
                         .disabled(state.shooting)
-                    if state.session == nil {
-                        Menu {
-                            let modelName = model.link.deviceIdentity?["model"] ?? model.link.model
-                            if ["B3110","PICO Space Pro"].contains(modelName) || model.link.vendor == "quest" {
-                                Button("4K（3840×2160）") { record(quality:"4K") }
-                                Button("2K（2560×1440）") { record(quality:"2K") }
-                                if model.link.vendor != "quest" {
-                                    Divider()
-                                    Text("切换前请停止录屏、投屏和串流")
-                                    Text("可能短暂重启头显系统界面")
-                                }
-                            } else {
-                                Button("系统默认") { record() }
-                            }
-                        } label: {
-                            Label("一键录制",deskImage:"record.circle")
-                        }
-                        .menuStyle(.borderlessButton).menuIndicator(.visible)
-                        .font(.system(size:13,weight:.medium)).fixedSize()
-                        .padding(.horizontal,10).frame(height:DeskControlStyle.height)
-                        .background(Color.secondary.opacity(0.10),in:RoundedRectangle(cornerRadius:7))
-                        .deskHover(radius:7)
+                    if state.session == nil && !state.stopping {
+                        let modelName = model.link.deviceIdentity?["model"] ?? model.link.model
+                        let qualities = ["B3110","PICO Space Pro"].contains(modelName) || model.link.vendor == "quest"
+                        DeskDropdown(title:"一键录制",icon:"record.circle",choices:qualities ? [
+                            DeskDropdownChoice(title:"4K（3840×2160）") { record(quality:"4K") },
+                            DeskDropdownChoice(title:"2K（2560×1440）") { record(quality:"2K") }
+                        ] : [DeskDropdownChoice(title:"系统默认") { record() }])
                         .help("每次最多录制 3 分钟，切换前请停止录屏、投屏和串流，可能短暂重启头显系统界面")
                     } else {
-                        DeskAction(state.stopping ? "保存中…" : "停止录制",icon:"stop.fill",role:.destructive) { record() }
+                        DeskAction(state.stopping ? "保存中…" : "停止录制",icon:"stop.fill",role:.destructive,action:stopRecording)
                             .disabled(state.stopping || state.owner != target)
                     }
                 }.disabled(state.cleaning || target == nil || !model.ready || target != model.link.target)
@@ -746,18 +737,9 @@ struct CaptureSection: View {
                         if !NSWorkspace.shared.open(CaptureFile.folder) { model.toast("无法打开历史文件夹",error:true) }
                     } catch { model.toast(error.localizedDescription,error:true) }
                 }.help("打开本机截图与录屏文件夹")
-                Menu {
-                    ForEach(Model.headsetMedia, id: \.path) { entry in
-                        Button(entry.name) { model.showHeadsetMedia(entry.path, target:target) }
-                    }
-                } label: {
-                    Label("查看头显",deskImage:"vision.pro")
-                }
-                .menuStyle(.borderlessButton).menuIndicator(.visible)
-                .font(.system(size:13,weight:.medium)).fixedSize()
-                .padding(.horizontal,10).frame(height:DeskControlStyle.height)
-                .background(Color.secondary.opacity(0.10),in:RoundedRectangle(cornerRadius:7))
-                .deskHover(radius:7).help("在文件管理中查看头显截图或录屏")
+                DeskDropdown(title:"查看头显",icon:"vision.pro",choices:Model.headsetMedia.map { entry in
+                    DeskDropdownChoice(title:entry.name) { model.showHeadsetMedia(entry.path,target:target) }
+                }).help("在文件管理中查看头显截图或录屏")
                 .disabled(!model.ready || target == nil || target != model.link.target)
                 DeskAction("实时画面",icon:"video") {
                     let link = model.link

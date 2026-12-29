@@ -31,7 +31,7 @@ class SharedStorageTests(unittest.TestCase):
         args = shlex.split(command)
         args[2] = args[2].replace("/sdcard", shlex.quote(str(self.device)))
         if sys.platform == "darwin":
-            args[2] = args[2].replace("stat -c %s", "stat -f %z").replace("mv -nT", "mv -n")
+            args[2] = args[2].replace("stat -c %s:%Y", "stat -f %z:%m").replace("stat -c %s", "stat -f %z").replace("mv -nT", "mv -n")
         output = subprocess.run(args, env=dict(os.environ, COPYFILE_DISABLE="1"), stdin=source if source is not None else subprocess.DEVNULL,
                                 stdout=destination or subprocess.PIPE,
                                 stderr=subprocess.PIPE, check=False, timeout=timeout)
@@ -73,7 +73,7 @@ class SharedStorageTests(unittest.TestCase):
         self.assertEqual(self.run_files("mkdir", directory), {})
         self.assertEqual(self.run_files("upload", directory + "/" + name, source), {})
         self.assertEqual(self.run_files("list", directory), {
-            "items": [{"name": name, "dir": False, "size": len(binary)}],
+            "items": [{"name": name, "dir": False, "size": len(binary), "mtime":str(int((self.device / directory / name).stat().st_mtime))}],
         })
         self.assertEqual(self.run_files("list", ""), {
             "items": [{"name": directory, "dir": True, "size": 0}],
@@ -111,12 +111,44 @@ class SharedStorageTests(unittest.TestCase):
         self.assertEqual((self.device/"x").read_text(), "src")
         self.assertEqual((self.device/"a/x").read_text(), "dst")
 
+    def test_batch_mixed(self):
+        import zipfile
+        folder = self.device / "目录"
+        folder.mkdir()
+        (folder / "内容.txt").write_bytes(b"inside")
+        single = self.device / "a ' ;.txt"
+        single.write_bytes(b"outside")
+        rows = [{"path": single.name, "dir":False}, {"path":folder.name, "dir":True}]
+        data = json.dumps(rows)
+        self.assertEqual(self.run_files("batch-download", data, self.local), {"succeeded":2, "failed":0})
+        self.assertEqual((self.local / single.name).read_bytes(), b"outside")
+        with zipfile.ZipFile(self.local / "目录.zip") as z:
+            self.assertEqual(z.read("目录/内容.txt"), b"inside")
+        self.assertEqual(self.run_files("batch-download", data, self.local)["failed"], 2)
+        for bad in ("", ".", "..", "/root", "other/b", single.name):
+            with self.assertRaises(RuntimeError):
+                self.run_files("batch-delete", json.dumps([rows[0], {"path":bad,"dir":True}]))
+            self.assertTrue(single.exists())
+        self.assertEqual(self.run_files("batch-delete", data), {"succeeded":2,"failed":0})
+        self.assertEqual(list(self.device.iterdir()), [])
+
+    def test_batch_partial_link_and_type_change(self):
+        (self.device / "real").mkdir()
+        (self.device / "link").symlink_to(self.local)
+        (self.device / "file").touch()
+        rows = [{"path":n, "dir":n=="link"} for n in ("real","link","file")]
+        self.assertEqual(self.run_files("batch-delete", json.dumps(rows)), {"succeeded":1,"failed":2})
+        self.assertTrue((self.device / "real").is_dir())
+        self.assertTrue((self.device / "link").is_symlink())
+
     def test_thumbnail_batch(self):
         adb = Mock(return_value="warning\n0:YWJj\n2:ignored")
         with patch.object(desk, "bind", return_value=("key","pico",adb)):
             result = desk.thumbs("key", "相册", "图 1.png","视频.mp4")
             self.assertEqual(result, {"images":{"图 1.png":"YWJj"}})
-            self.assertEqual(adb.call_args.args[:3], ("shell","rm","-f"))
+            self.assertEqual(adb.call_count, 2)
+            self.assertIn("rm -f ", adb.call_args.args[1])
+            self.assertTrue(adb.call_args.kwargs["verify"])
             for names in [[], ["../outside"], ["a/b"], ["a.jpg"]*13]:
                 with self.assertRaises(RuntimeError):
                     desk.thumbs("key", "", *names)

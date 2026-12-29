@@ -1,7 +1,7 @@
 import ast
 from functools import lru_cache
 import json
-from collections import namedtuple
+from collections import namedtuple, OrderedDict
 from concurrent.futures import Future
 import os
 from pathlib import Path, PureWindowsPath
@@ -158,7 +158,10 @@ class StartupTests(unittest.TestCase):
                                        "wifi_connection_hint", "usb_connection_hint",
                                        "headset_wireless_guidance", "headset_wireless_hint",
                                        "auto_reconnect_hint"}]
-        tree.body = functions + [node for node in assistant.body if isinstance(node, ast.FunctionDef)
+        constants = [node for node in tree.body if isinstance(node, ast.Assign)
+                     and any(isinstance(target, ast.Name) and target.id in {"LINKDESK_FOLDER", "FILE_SHORTCUTS"}
+                             for target in node.targets)]
+        tree.body = constants + functions + [node for node in assistant.body if isinstance(node, ast.FunctionDef)
                      and node.name in {"configure_reconnect", "finish_setup_pair", "maybe_offer_first_setup",
                                        "pair_direct", "companion_setup_copy", "update_direct_pair_label",
                                        "current_pairing_needs_repair", "maybe_check_companion",
@@ -346,6 +349,11 @@ class StartupTests(unittest.TestCase):
         switch(window, 1)
         window.load_files.assert_called_once_with("", storage="external")
         window.file_storage.SetSelection.assert_not_called()
+        window.load_files.reset_mock()
+        window.pending = True
+        window.pending_quiet_status = True
+        switch(window, 1)
+        window.load_files.assert_called_once_with("", storage="external")
 
     def test_file_upload_keeps_target_for_both_files_and_directories(self):
         methods = self.setup_methods(None)
@@ -1325,7 +1333,11 @@ class StartupTests(unittest.TestCase):
 
     def test_successful_directory_list_resumes_polling_without_forcing_status_read(self):
         methods = self.setup_methods(None)
-        window = Mock(token="headset", pending=None, closing=False, file_picker_open=False)
+        window = Mock(token="headset", file_token="headset", pending=None, closing=False, file_picker_open=False,
+                      file_directory_cache=OrderedDict(), file_thumb_cache=OrderedDict(), file_route_generation=0,
+                      file_path="", storage_ids=["internal"], file_next_route=None)
+        window.selected_storage.return_value = "internal"
+        window.file_context.side_effect = lambda: (window.file_token, window.file_path, "internal")
         methods["load_files"](window, "Download")
         action, done = window.submit.call_args.args
         self.assertEqual(window.submit.call_args.kwargs, {"refresh_status": False, "loading": "files"})
@@ -1874,9 +1886,12 @@ class DesktopLayoutTests(unittest.TestCase):
         methods = self.methods("Assistant", {"accept_file_root", "load_files"})
         methods.update(FILES_PAGE=2)
         window = Mock(token="A", file_token="A", closing=False, file_refresh_needed=True,
-                      file_path="", file_ready=False, pending=None)
+                      file_path="", file_ready=False, pending=None, file_directory_cache=OrderedDict(),
+                      file_thumb_cache=OrderedDict(), file_route_generation=0, file_request=None,
+                      file_next_route=None, storage_ids=["internal", "usb"])
         window.book.GetSelection.return_value = 2
         window.selected_storage.return_value = "internal"
+        window.file_context.side_effect = lambda: (window.file_token, window.file_path, window.selected_storage.return_value)
         accept = methods["accept_file_root"]
         accept(window, "stale", [])
         window.file_path = "Download"
@@ -1895,6 +1910,91 @@ class DesktopLayoutTests(unittest.TestCase):
         self.assertEqual(window.submit.call_args.args[0], root.result)
         methods["load_files"](window, "", notify=True)
         self.assertNotEqual(window.submit.call_args.args[0], root.result)
+
+    def test_directory_cache_is_read_only_and_only_latest_navigation_is_requested(self):
+        methods = self.methods("Assistant", {"load_files", "file_actions_ready"})
+        methods["desk"] = Mock()
+        target = ("A", "Pictures", "internal")
+        cached = [{"name": "old.png", "dir": False, "size": 10}]
+        window = Mock(token="A", file_token="A", closing=False, pending=None,
+                      pending_quiet_status=False, file_request=None, file_next_route=None,
+                      file_path="", file_ready=True, file_items=[], file_route_generation=0,
+                      file_directory_cache=OrderedDict({target: cached}), file_thumb_cache=OrderedDict(),
+                      storage_ids=["internal"])
+        window.file_context.side_effect = lambda: (window.file_token, window.file_path, "internal")
+        window.selected_storage.return_value = "internal"
+        callbacks = []
+
+        def submit(read, done, **kwargs):
+            callbacks.append((read, done))
+            window.pending = window.file_request = object()
+
+        window.submit.side_effect = submit
+        methods["load_files"](window, "Pictures")
+        self.assertIs(window.file_items, cached)
+        self.assertFalse(methods["file_actions_ready"](window))
+        methods["load_files"](window, "Documents")
+        methods["load_files"](window, "Download")
+        self.assertEqual(window.file_path, "Download")
+        self.assertEqual(len(callbacks), 1)
+        window.pending = window.file_request = None
+        callbacks[0][1]({"items": [{"name": "stale", "dir": False}]}, "")
+        self.assertEqual(len(callbacks), 2)
+        callbacks[1][0]()
+        methods["desk"].files.assert_called_once_with("A", "list", "Download", storage="internal")
+        self.assertEqual(window.file_items, [])
+        self.assertFalse(methods["file_actions_ready"](window))
+        fresh = [{"name": "fresh.txt", "dir": False, "size": 1}]
+        window.pending = window.file_request = None
+        callbacks[1][1]({"items": fresh}, "")
+        self.assertTrue(methods["file_actions_ready"](window))
+        self.assertEqual(window.file_directory_cache[("A", "Download", "internal")], fresh)
+
+    def test_mixed_file_selection_and_batch_delete_uses_one_confirmation(self):
+        methods = self.methods("Assistant", {"toggle_file_selection", "select_all_files", "batch_file_change"})
+        methods.update(json=json, desk=Mock())
+        wx = methods["wx"]
+        wx.ID_YES, wx.YES_NO, wx.NO_DEFAULT, wx.ICON_WARNING = 1, 1, 2, 4
+        dialog = MagicMock()
+        dialog.__enter__.return_value = dialog
+        dialog.ShowModal.return_value = wx.ID_YES
+        wx.MessageDialog = Mock(return_value=dialog)
+        window = Mock(file_multi_mode=True, file_items=[{"name":"a.png", "dir":False}, {"name":"sub", "dir":True}],
+                      file_selected_names=set(), file_thumb_cache=OrderedDict(), file_directory_cache=OrderedDict())
+        window.file_context.return_value = ("A", "Pictures", "internal")
+        window.child_file_path.side_effect = lambda name: "Pictures/" + name
+        window.file_actions_ready.return_value = window.check_file_context.return_value = True
+        select = methods["toggle_file_selection"]
+        select(window, 0)
+        self.assertEqual(window.file_selected_names, {"a.png"})
+        methods["select_all_files"](window)
+        self.assertEqual(window.file_selected_names, {"a.png", "sub"})
+        methods["select_all_files"](window)
+        self.assertEqual(window.file_selected_names, set())
+        methods["select_all_files"](window)
+        methods["batch_file_change"](window, "batch-delete")
+        wx.MessageDialog.assert_called_once()
+        self.assertIn("全部内容也将删除", wx.MessageDialog.call_args.args[1])
+        work, done = window.submit.call_args.args
+        work()
+        self.assertEqual(methods["desk"].files.call_args.args[:2], ("A", "batch-delete"))
+        self.assertEqual(json.loads(methods["desk"].files.call_args.args[2]),
+                         [{"path":"Pictures/a.png", "dir":False}, {"path":"Pictures/sub", "dir":True}])
+        done({"succeeded":1, "failed":1}, "")
+        self.assertEqual(window.file_selected_names, set())
+        self.assertTrue(window.file_refresh_needed)
+        window.toast.assert_called_with("已删除 1 项，失败 1 项", True)
+        methods["select_all_files"](window)
+        wx.ID_OK, wx.DD_DEFAULT_STYLE, wx.DD_DIR_MUST_EXIST = 2, 1, 2
+        dialog.ShowModal.return_value = wx.ID_OK
+        dialog.GetPath.return_value = r"C:\Downloads"
+        wx.DirDialog = Mock(return_value=dialog)
+        methods["batch_file_change"](window, "batch-download")
+        wx.DirDialog.assert_called_once()
+        window.submit.call_args.args[0]()
+        self.assertEqual(methods["desk"].files.call_args.args[1:],
+                         ("batch-download", '[{"path":"Pictures/a.png","dir":false},{"path":"Pictures/sub","dir":true}]',
+                          r"C:\Downloads", "internal"))
 
     def test_files_reentry_restores_pending_request_without_duplicate(self):
         methods = self.methods("Assistant", {"select"})
@@ -2447,7 +2547,7 @@ class DesktopLayoutTests(unittest.TestCase):
         methods["FILES_PAGE"] = 2
         for current in (True, False):
             frame = Mock(pending=Future(), pending_quiet_status=True, closing=False,
-                         file_ready=True, token="headset", file_token="headset")
+                         file_ready=True, token="headset", file_token="headset" if current else "other")
             frame.book.GetSelection.return_value = 2
             frame.file_context.return_value = ("headset", "", "internal")
             frame.file_items = [{"name": "目录", "dir": True}]
@@ -2457,12 +2557,6 @@ class DesktopLayoutTests(unittest.TestCase):
             view.target.return_value = (0, "")
             view.run.side_effect = lambda i, label: methods["run"](view, i, label)
             methods["activate"](view, Mock())
-            methods["activate"](view, Mock())
-            frame.load_files.assert_not_called()
-            frame.pending = None
-            if not current:
-                frame.file_items = [{"name": "其他目录", "dir": True}]
-            frame.quiet_status_action()
             if current:
                 frame.load_files.assert_called_once_with("目录")
             else:
@@ -2626,13 +2720,18 @@ class MediaPlaybackTests(unittest.TestCase):
                                 recording_done=Mock(), recording_stop_done=Mock())
         owner.start_headset_recording = self.methods["start_headset_recording"].__get__(owner)
         self.methods["toggle_headset_recording"](owner, None)
-        self.assertEqual([c.args[1] for c in menu.Append.call_args_list[:2]], ["4K（3840×2160）", "2K（2560×1440）"])
+        self.assertEqual([c.args[1] for c in menu.Append.call_args_list], ["4K（3840×2160）", "2K（2560×1440）"])
         owner.media_worker.submit.assert_not_called()
         choose_2k = menu.Bind.call_args_list[1].args[1]
         choose_2k(None)
         self.assertEqual(owner.media_worker.submit.call_args.args[-4:], ("headset", "a" * 32, "start", "2K"))
+        menu.Bind.call_args_list[0].args[1](None)
+        self.assertEqual(owner.media_worker.submit.call_count, 1)
         self.methods["toggle_headset_recording"](owner, None)
         self.assertEqual(owner.media_worker.submit.call_args.args[-3:], ("headset", "a" * 32, "stop"))
+        self.methods["toggle_headset_recording"](owner, None)
+        choose_2k(None)
+        self.assertEqual(owner.media_worker.submit.call_count, 2)
         wx.Menu.assert_called_once()
 
     def test_recording_reports_stop_and_save_through_public_notice(self):

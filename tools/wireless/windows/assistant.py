@@ -18,7 +18,7 @@ from uuid import uuid4
 
 from base64 import b64decode
 from io import BytesIO
-from collections import deque
+from collections import deque, OrderedDict
 
 import wx
 import wx.adv
@@ -60,6 +60,10 @@ VIDEO_TYPES = {".mp4", ".m4v", ".mov", ".avi", ".wmv", ".webm", ".mkv"}
 MEDIA_TYPES = IMAGE_TYPES.keys() | VIDEO_TYPES
 DEVICE_FILE_DRAG = "VR-LinkDesk-Device-File"
 LINKDESK_FOLDER = "Android/media/com.picoforge.linkdesk.companion/VR LinkDesk"
+FILE_SHORTCUTS = (("VR LinkDesk 文件夹", LINKDESK_FOLDER), ("相册", "DCIM"),
+                  ("截图", "DCIM/Screenshots"), ("录屏", "DCIM/ScreenRecording"),
+                  ("下载", "Download"), ("文档", "Documents"), ("图片", "Pictures"),
+                  ("视频", "Movies"), ("音乐", "Music"))
 OVERPORT_RELEASE = "https://github.com/ovrport/app/releases/latest"
 LOGIN_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 LOGIN_RUN_NAME = "PicoForge.VRLinkDesk"
@@ -1998,10 +2002,10 @@ class StorageMenu(DeskButton):
         size = parent.FromDIP((width if width is not None else -1, CONTROL_HEIGHT))
         super().__init__(parent, self.choices[0], size=size, kind="plain")
         self.SetBackgroundColour("#FFFFFF")
-        self.SetForegroundColour("#0657FF")
+        self.SetForegroundColour("#282828")
         self.SetMinSize(size)
         self.SetFont(desk_font(CONTROL_TEXT_SIZE))
-        self.arrow = icon_bitmap(self.FromDIP(14), GLYPHS["chevron.down"], stroke="#0657FF")
+        self.arrow = icon_bitmap(self.FromDIP(12), GLYPHS["chevron.down"], stroke="#282828")
         self.SetSelection(0)
         self.Bind(wx.EVT_BUTTON, self.open_menu)
 
@@ -3086,9 +3090,20 @@ class FileInteraction:
                          lambda _: self.frame.file_actions_ready())
 
     def item_fill(self, index, selected, resting):
+        if self.frame.file_multi_mode is True:
+            selected = self.frame.file_items[index]["name"] in self.frame.file_selected_names
         if selected or self.highlight == index:
             return "#E1EAFF"
         return "#EFF5FF" if self.hovered_item == index and self.frame.file_actions_ready() else resting
+
+    def draw_file_check(self, dc, item, x, y):
+        selected = item["name"] in self.frame.file_selected_names
+        dip = self.FromDIP
+        dc.SetPen(wx.Pen("#0657FF" if selected else "#9C9CA2", dip(1)))
+        dc.SetBrush(wx.Brush("#0657FF" if selected else "#FFFFFF"))
+        dc.DrawRoundedRectangle(x, y, dip(20), dip(20), dip(4))
+        if selected:
+            dc.DrawBitmap(self.file_checkmark, x + dip(3), y + dip(3), True)
 
     def show_menu(self, event):
         point = event.GetPosition()
@@ -3097,6 +3112,8 @@ class FileInteraction:
 
     def popup_actions(self, index, position=wx.DefaultPosition):
         frame = self.frame
+        if frame.file_multi_mode is True:
+            return
         if frame.file_list is not self or not 0 <= index < len(frame.file_items) or frame.closing:
             return
         if not frame.file_ready or not frame.token or frame.token != frame.file_token:
@@ -3139,12 +3156,12 @@ class FileInteraction:
                     or frame.file_items[index] is not item):
                 frame.toast("文件列表已变化，请重新选择。", info=True)
                 return
-            if not frame.file_actions_ready():
+            if not frame.file_actions_ready() and choice != "打开":
                 frame.toast("当前任务尚未完成，请稍后重试。", info=True)
                 return
             self.run(index, "下载" if choice == "下载为 ZIP" else choice)
 
-        if frame.pending and frame.pending_quiet_status:
+        if frame.pending and frame.pending_quiet_status and choice != "打开":
             frame.pending.add_done_callback(lambda _: wx.CallAfter(perform))
         else:
             perform()
@@ -3165,8 +3182,12 @@ class FileInteraction:
         self.origin = None
         event.Skip()
         self.Refresh()
-        if pressed == self.target(event.Position) and pressed[1] and self.frame.file_items[pressed[0]] is self.pressed_item:
-            self.run(*pressed)
+        if (pressed == self.target(event.Position) and 0 <= pressed[0] < len(self.frame.file_items)
+                and self.frame.file_items[pressed[0]] is self.pressed_item):
+            if self.frame.file_multi_mode is True:
+                self.frame.toggle_file_selection(pressed[0])
+            elif pressed[1]:
+                self.run(*pressed)
 
     def clear_action_hint(self, event=None):
         if self.hovered_item != wx.NOT_FOUND:
@@ -3193,7 +3214,7 @@ class FileInteraction:
                 self.SetToolTip(label)
             else:
                 self.UnsetToolTip()
-        if event.Dragging() and event.LeftIsDown() and self.origin and self.pressed != wx.NOT_FOUND:
+        if self.frame.file_multi_mode is not True and event.Dragging() and event.LeftIsDown() and self.origin and self.pressed != wx.NOT_FOUND:
             index, label = self.pressed
             if not label and index >= 0 and abs(event.X-self.origin.x)+abs(event.Y-self.origin.y) > self.FromDIP(6):
                 self.origin = None
@@ -3210,6 +3231,18 @@ class FileInteraction:
         if event.KeyCode in (wx.WXK_UP, wx.WXK_DOWN, wx.WXK_PAGEUP, wx.WXK_PAGEDOWN,
                              wx.WXK_HOME, wx.WXK_END):
             self.clear_action_hint()
+        if self.frame.file_multi_mode is True:
+            if event.ControlDown() and event.KeyCode == ord("A"):
+                self.frame.select_all_files()
+            elif event.KeyCode in (wx.WXK_SPACE, wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+                self.frame.toggle_file_selection(self.GetSelection())
+            elif event.KeyCode == wx.WXK_DELETE:
+                self.frame.batch_file_change("batch-delete")
+            elif event.ControlDown() and event.KeyCode == ord("D"):
+                self.frame.batch_file_change("batch-download")
+            else:
+                event.Skip()
+            return
         shortcuts = {wx.WXK_RETURN:"打开", wx.WXK_NUMPAD_ENTER:"打开", wx.WXK_DELETE:"删除"}
         if event.ControlDown():
             shortcuts.update({ord("M"): "移动", ord("D"): "下载", ord("C"): "复制"})
@@ -3221,36 +3254,31 @@ class FileInteraction:
             event.Skip()
 
     def activate(self, event):
+        if self.frame.file_multi_mode is True:
+            return
         index, label = self.target(event.Position)
         if not label:
             self.run(index, "打开")
 
     def run(self, index, label):
         frame = self.frame
+        if frame.file_multi_mode is True:
+            return
         if frame.closing or frame.file_list is not self or not 0 <= index < len(frame.file_items):
             return
         item = frame.file_items[index]
-        if (label == "打开" and item["dir"] and frame.pending and frame.pending_quiet_status
-                and frame.file_ready and frame.token and frame.token == frame.file_token):
-            context = frame.file_context()
-
-            def open_after_status():
-                if (frame.book.GetSelection() == FILES_PAGE and frame.file_list is self
-                        and frame.file_context() == context and index < len(frame.file_items)
-                        and frame.file_items[index] is item and frame.file_actions_ready()):
-                    self.run(index, label)
-
-            frame.quiet_status_action = open_after_status
+        if label == "打开" and item["dir"]:
+            if (frame.token and frame.file_token == frame.token and
+                    (not frame.pending or frame.pending_quiet_status is True or frame.pending is frame.file_request)):
+                self.SetSelection(index)
+                frame.load_files(frame.child_file_path(item["name"]))
             return
         if not frame.file_actions_ready():
             return
         self.SetSelection(index)
-        if label == "打开" and item["dir"]:
-            frame.load_files(frame.child_file_path(item["name"]))
-        else:
-            {"打开":frame.preview_file, "预览":frame.preview_file, "下载":frame.download_file,
-             "复制":frame.pick_copy_folder, "移动":frame.pick_move_folder,
-             "详情":frame.show_file_details, "删除":frame.delete_file}[label](None)
+        {"打开":frame.preview_file, "预览":frame.preview_file, "下载":frame.download_file,
+         "复制":frame.pick_copy_folder, "移动":frame.pick_move_folder,
+         "详情":frame.show_file_details, "删除":frame.delete_file}[label](None)
 
 
 class FileRows(FileInteraction, wx.VListBox):
@@ -3266,6 +3294,7 @@ class FileRows(FileInteraction, wx.VListBox):
         self.document = icon_bitmap(self.FromDIP(22), GLYPHS["doc"], stroke="#77777C")
         self.photo = icon_bitmap(self.FromDIP(22), GLYPHS["photo"], stroke="#77777C")
         self.video = icon_bitmap(self.FromDIP(22), GLYPHS["video"], stroke="#77777C")
+        self.file_checkmark = icon_bitmap(self.FromDIP(14), GLYPHS["checkmark"], stroke="#FFFFFF")
         self.action_icons = {}
         for label in ("下载", "复制", "移动", "详情", "删除"):
             path, danger = action_style(label)
@@ -3286,6 +3315,8 @@ class FileRows(FileInteraction, wx.VListBox):
         return self.VirtualHitTest(point[1]), 0
 
     def controls(self, item, rect):
+        if self.frame.file_multi_mode is True or self.frame.file_ready is False:
+            return
         for i, label in enumerate(self.action_icons):
             x = rect.Right + 1 - self.FromDIP(CONTENT_RIGHT - ACTION_GAP + (len(self.action_icons) - i) * (CONTROL_HEIGHT + ACTION_GAP))
             y = rect.y + (rect.height - self.FromDIP(32)) // 2
@@ -3325,8 +3356,12 @@ class FileRows(FileInteraction, wx.VListBox):
             icon = self.photo
         elif suffix in VIDEO_TYPES:
             icon = self.video
-        dc.DrawBitmap(icon, dip(4), rect.y+(rect.height-icon.Height)//2, True)
-        end = controls[0][1].x - dip(10)
+        offset = 0
+        if self.frame.file_multi_mode is True:
+            self.draw_file_check(dc, item, dip(4), rect.y+(rect.height-dip(20))//2)
+            offset = dip(30)
+        dc.DrawBitmap(icon, dip(4)+offset, rect.y+(rect.height-icon.Height)//2, True)
+        end = controls[0][1].x - dip(10) if controls else rect.Right - dip(CONTENT_RIGHT + 10)
         if not item["dir"] and item["size"] >= 0:
             size = space_size(item["size"])
             width = dc.GetTextExtent(size)[0]
@@ -3334,8 +3369,8 @@ class FileRows(FileInteraction, wx.VListBox):
             draw_text(dc, size, end-width, rect.y+(rect.height-dc.GetCharHeight())//2)
             end -= width + dip(10)
         dc.SetTextForeground("#282828")
-        name = wx.Control.Ellipsize(item["name"], dc, wx.ELLIPSIZE_MIDDLE, max(1, end-dip(40)))
-        draw_text(dc, name, dip(40), rect.y+(rect.height-dc.GetCharHeight())//2)
+        name = wx.Control.Ellipsize(item["name"], dc, wx.ELLIPSIZE_MIDDLE, max(1, end-dip(40)-offset))
+        draw_text(dc, name, dip(40)+offset, rect.y+(rect.height-dc.GetCharHeight())//2)
         dc.SetPen(wx.Pen("#E6E6E6"))
         dc.DrawLine(rect.x, rect.Bottom, rect.Right + 1 - dip(CONTENT_RIGHT), rect.Bottom)
 
@@ -3368,6 +3403,7 @@ class FileGrid(FileInteraction, DeskScroller):
                       for key in ("folder", "doc", "video", "photo")}
         self.more = artwork_bitmap("ellipsis.circle.svg", self.FromDIP(18))
         self.play = icon_bitmap(self.FromDIP(28), GLYPHS["play.circle.fill"], circle="#49494D")
+        self.file_checkmark = icon_bitmap(self.FromDIP(14), GLYPHS["checkmark"], stroke="#FFFFFF")
         self.Bind(wx.EVT_SIZE, self.resize)
         self.Bind(wx.EVT_PAINT, self.paint)
         self.Bind(wx.EVT_LEFT_DOWN, self.press)
@@ -3436,7 +3472,9 @@ class FileGrid(FileInteraction, DeskScroller):
         menu_right = self.tile_width - self.card_inset
         menu = (self.title_top <= dy < self.title_top + self.title_height
                 and menu_right - self.title_height <= dx < menu_right)
-        return index, "操作" if menu else ""
+        actions_visible = (getattr(self.frame, "file_multi_mode", False) is not True
+                           and getattr(self.frame, "file_ready", True) is not False)
+        return index, "操作" if menu and actions_visible else ""
 
     def HitTest(self, point):
         return self.target(point)[0], 0
@@ -3467,10 +3505,17 @@ class FileGrid(FileInteraction, DeskScroller):
             dc.DrawBitmap(bmp, x + (w-bmp.Width)//2, preview_center-bmp.Height//2, True)
             if kind == "video" and i in self.thumbs:
                 dc.DrawBitmap(self.play, x + (w-self.play.Width)//2, preview_center-self.play.Height//2, True)
-            name_width = max(1, menu_left - self.card_inset - dip(8))
+            multi = getattr(self.frame, "file_multi_mode", False) is True
+            actions_visible = not multi and getattr(self.frame, "file_ready", True) is not False
+            name_width = max(1, (menu_left if actions_visible else w - self.card_inset) - self.card_inset - dip(8))
             name = wx.Control.Ellipsize(item["name"], dc, wx.ELLIPSIZE_MIDDLE, name_width)
             center = y + self.title_top + self.title_height // 2
             draw_text(dc, name, x+self.card_inset, center - dc.GetCharHeight()//2)
+            if multi:
+                self.draw_file_check(dc, item, x+w-self.card_inset-dip(20), y+self.card_inset)
+                continue
+            if not actions_visible:
+                continue
             if (self.hovered_item, self.hovered_action) == (i, "操作") and self.frame.file_actions_ready():
                 dc.SetPen(wx.TRANSPARENT_PEN)
                 dc.SetBrush(wx.Brush(action_surface(fill, True, self.pressed == (i, "操作"))))
@@ -3485,7 +3530,7 @@ class FileGrid(FileInteraction, DeskScroller):
 
     def key(self, event):
         moves = {wx.WXK_LEFT:-1, wx.WXK_RIGHT:1, wx.WXK_UP:-self.columns, wx.WXK_DOWN:self.columns}
-        if event.KeyCode == wx.WXK_SPACE and self.selection >= 0:
+        if event.KeyCode == wx.WXK_SPACE and self.selection >= 0 and self.frame.file_multi_mode is not True:
             self.run(self.selection, "操作")
         elif event.KeyCode in moves and self.frame.file_items:
             self.clear_action_hint()
@@ -3824,9 +3869,15 @@ class Assistant(wx.Frame):
         self.file_preview = None
         self.file_drag = None
         self.file_picker_open = False
+        self.file_multi_mode = False
+        self.file_selected_names = set()
         self.file_thumb_epoch = 0
         self.file_thumb_pending = False
         self.file_thumb_rows = deque()
+        self.file_thumb_cache = OrderedDict()
+        self.file_directory_cache = OrderedDict()
+        self.file_route_generation = 0
+        self.file_next_route = None
         self.cleanup_auto_token = ""
         self.prefs = wx.Config("VR LinkDesk", "PicoForge")
         self.interval = 6000 if self.prefs.ReadBool("refresh", True) else 0
@@ -4082,7 +4133,11 @@ class Assistant(wx.Frame):
         self.menu_source = False
         self.last_verified = ""
         self.verified_assistant_at = ""
-        self.usb_picker = DeskButton(panel, "选择头显  ▾", kind="compact")
+        self.usb_picker = DeskButton(panel, "选择头显", kind="compact")
+        self.usb_picker.icon = self.usb_picker.disabled_icon = None
+        self.usb_picker.arrow = icon_bitmap(dip(12), GLYPHS["chevron.down"], stroke="#282828")
+        self.usb_picker.InvalidateBestSize()
+        self.usb_picker.SetMinSize(self.usb_picker.DoGetBestSize())
         self.usb_picker.Bind(wx.EVT_BUTTON, self.choose_usb_headset)
         self.usb_picker.Hide()
         body.Add(self.usb_picker, 0, wx.TOP, dip(12))
@@ -4758,12 +4813,13 @@ class Assistant(wx.Frame):
         content.Add(capture_row, 0, wx.EXPAND | wx.TOP, dip(12))
         self.capture_button = action(capture_row, "一键截图", self.capture_headset, True, kind="primary", icon="camera")
         self.recording_button = action(capture_row, "一键录制", self.toggle_headset_recording, True, icon="record.circle")
-        self.recording_button.SetToolTip("每次最多录制 3 分钟，切换前请停止录屏、投屏和串流，可能短暂重启头显系统界面")
+        self.recording_button.SetToolTip("每次最多录制 3 分钟")
         folder = action(capture_row, "查看本机", self.open_media_folder, icon="folder")
         folder.SetToolTip("打开本机截图与录屏文件夹")
         self.headset_media = action(capture_row, "查看头显",
                                     lambda event: self.show_file_shortcuts(event, media=True), True, icon="vision.pro")
-        self.headset_media.arrow = icon_bitmap(dip(12), GLYPHS["chevron.down"], stroke="#394255")
+        self.headset_media.SetForegroundColour("#282828")
+        self.headset_media.arrow = icon_bitmap(dip(12), GLYPHS["chevron.down"], stroke="#282828")
         self.headset_media.InvalidateBestSize()
         self.headset_media.SetMinSize(self.headset_media.DoGetBestSize())
         self.headset_media.SetToolTip("在文件管理中查看头显截图或录屏")
@@ -4828,6 +4884,8 @@ class Assistant(wx.Frame):
         if self.recording_session:
             token, _ = self.recording_session
             recording.Enable(token == self.token and not self.recording_stopping)
+        elif self.recording_stopping:
+            recording.Disable()
         recording.Refresh()
 
     def build_test_awake(self, panel, body, icon):
@@ -5286,7 +5344,7 @@ class Assistant(wx.Frame):
 
     def toggle_headset_recording(self, event):
         token = self.token
-        if not token:
+        if not token or self.recording_stopping:
             return
         if self.recording_session:
             target, session = self.recording_session
@@ -5311,17 +5369,13 @@ class Assistant(wx.Frame):
                 for quality, label in choices:
                     item = menu.Append(wx.ID_ANY, label)
                     menu.Bind(wx.EVT_MENU, lambda _, value=quality: self.start_headset_recording(token, value), item)
-                if selectable and not quest:
-                    menu.AppendSeparator()
-                    menu.Append(wx.ID_ANY, "切换前请停止录屏、投屏和串流").Enable(False)
-                    menu.Append(wx.ID_ANY, "可能短暂重启头显系统界面").Enable(False)
                 self.recording_button.PopupMenu(menu, (0, self.recording_button.GetSize().height))
             finally:
                 menu.Destroy()
         self.update_other_controls()
 
     def start_headset_recording(self, token, quality):
-        if self.recording_session or self.token != token or not self.available_other_target():
+        if self.recording_session or self.recording_stopping or self.token != token or not self.available_other_target():
             return
         session = uuid4().hex
         self.recording_session = (token, session)
@@ -5747,6 +5801,10 @@ class Assistant(wx.Frame):
             control.SetSelection(self.storage_ids.index(storage_id) if storage_id in self.storage_ids else 0)
         if previous_file_id not in self.storage_ids:
             self.close_file_preview()
+            self.clear_file_selection()
+            self.file_directory_cache.clear()
+            self.file_route_generation += 1
+            self.file_next_route = None
             self.file_ready = False
             self.file_items = []
             self.file_path = ""
@@ -6697,7 +6755,8 @@ class Assistant(wx.Frame):
         self.file_upload = DeskButton(page, label="上传文件", kind="primary")
         self.file_mkdir = DeskButton(page, label="新建文件夹", kind="compact")
         self.file_shared = DeskButton(page, label="快捷入口", kind="compact")
-        self.file_shared.arrow = icon_bitmap(self.FromDIP(12), GLYPHS["chevron.down"], stroke="#394255")
+        self.file_shared.SetForegroundColour("#282828")
+        self.file_shared.arrow = icon_bitmap(self.FromDIP(12), GLYPHS["chevron.down"], stroke="#282828")
         self.file_shared.InvalidateBestSize()
         self.file_shared.SetMinSize(self.file_shared.DoGetBestSize())
         self.file_shared.SetToolTip("打开头显内部存储中的常用文件夹")
@@ -6717,13 +6776,26 @@ class Assistant(wx.Frame):
         location_row.AddSpacer(dip(CONTENT_RIGHT))
         body.Add(location_row, 0, wx.EXPAND | wx.BOTTOM, dip(12))
         status_row = wx.BoxSizer(wx.HORIZONTAL)
-        self.file_hint = DeskLabel(page, label="拖入本机文件或文件夹即可上传到当前目录")
+        self.file_hint = DeskLabel(page, label="拖入本机文件或文件夹即可上传到当前目录",
+                                   style=wx.ST_ELLIPSIZE_END | wx.ST_NO_AUTORESIZE)
         self.file_hint.SetForegroundColour("#747478")
         self.file_hint.SetFont(desk_font(12))
+        self.file_hint.SetMinSize((1, self.file_hint.GetCharHeight()))
         status_row.Add(self.file_hint, 1, wx.ALIGN_CENTER_VERTICAL)
         self.file_count = DeskLabel(page)
         self.file_count.SetForegroundColour("#747478")
         status_row.Add(self.file_count, 0, wx.ALIGN_CENTER_VERTICAL)
+        select_icon = icon_bitmap(dip(ACTION_ICON_SIZE), GLYPHS["checkmark.circle"], stroke="#282828")
+        self.file_multi = DeskButton(page, label="多选", kind="compact", icon=select_icon)
+        self.file_multi_all = DeskButton(page, label="全选", kind="compact", icon=select_icon)
+        self.file_multi_download = DeskButton(page, label="下载", kind="compact")
+        self.file_multi_delete = DeskButton(page, label="删除", kind="compact")
+        self.file_multi.Bind(wx.EVT_BUTTON, self.toggle_file_mode)
+        self.file_multi_all.Bind(wx.EVT_BUTTON, lambda _: self.select_all_files())
+        self.file_multi_download.Bind(wx.EVT_BUTTON, lambda _: self.batch_file_change("batch-download"))
+        self.file_multi_delete.Bind(wx.EVT_BUTTON, lambda _: self.batch_file_change("batch-delete"))
+        for button in (self.file_multi, self.file_multi_all, self.file_multi_download, self.file_multi_delete):
+            status_row.Add(button, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, dip(ACTION_GAP))
         status_row.AddSpacer(dip(CONTENT_RIGHT))
         body.Add(status_row, 0, wx.EXPAND | wx.BOTTOM, dip(10))
 
@@ -6757,7 +6829,8 @@ class Assistant(wx.Frame):
         self.update_file_actions()
 
     def switch_storage(self, index):
-        if self.pending or self.closing or not self.token or not 0 <= index < len(self.storage_ids):
+        if (self.closing or not self.token or not 0 <= index < len(self.storage_ids)
+                or (self.pending and self.pending is not self.file_request and self.pending_quiet_status is not True)):
             return
         self.load_files("", storage=self.storage_ids[index])
 
@@ -6794,6 +6867,34 @@ class Assistant(wx.Frame):
     def child_file_path(self, name):
         return f"{self.file_path}/{name}" if self.file_path else name
 
+    def clear_file_selection(self):
+        self.file_multi_mode = False
+        self.file_selected_names.clear()
+
+    def toggle_file_mode(self, event):
+        if not self.file_actions_ready():
+            return
+        self.file_multi_mode = not self.file_multi_mode
+        self.file_selected_names.clear()
+        self.file_list.clear_action_hint()
+        self.update_file_actions()
+        self.file_list.Refresh()
+
+    def toggle_file_selection(self, index):
+        if not self.file_multi_mode or not self.file_actions_ready() or not 0 <= index < len(self.file_items):
+            return
+        self.file_selected_names.symmetric_difference_update({self.file_items[index]["name"]})
+        self.update_file_actions()
+        self.file_list.Refresh()
+
+    def select_all_files(self):
+        if not self.file_multi_mode or not self.file_actions_ready():
+            return
+        names = {item["name"] for item in self.file_items}
+        self.file_selected_names = set() if names == self.file_selected_names else names
+        self.update_file_actions()
+        self.file_list.Refresh()
+
     def update_file_actions(self, event=None):
         connected = bool(self.token and self.file_token == self.token)
         ready = connected and self.file_ready
@@ -6805,18 +6906,29 @@ class Assistant(wx.Frame):
         self.file_shared.Enable(connected)
         self.file_upload.Enable(ready)
         self.file_mkdir.Enable(ready)
-        self.file_hint.SetLabel("拖入本机文件或文件夹即可上传。拖动头显内的项目到文件夹即可移动" if connected else "")
+        multi = self.file_multi_mode
+        count = len(self.file_selected_names)
+        self.file_hint.SetLabel("" if multi or not connected else "拖入本机文件或文件夹即可上传。拖动头显内的项目到文件夹即可移动")
+        self.file_multi.SetLabel("取消多选" if multi else "多选")
+        self.file_multi.Enable(ready)
+        self.file_multi_all.SetLabel("取消全选" if self.file_items and count == len(self.file_items) else "全选")
+        self.file_multi_all.Enable(ready and bool(self.file_items))
+        for button in (self.file_multi_all, self.file_multi_download, self.file_multi_delete):
+            button.Show(multi)
+        for button in (self.file_multi_download, self.file_multi_delete):
+            button.Enable(ready and count > 0)
         empty = (not self.file_items and ready
                  and self.content_loading_page is not self.file_list.GetParent())
         self.file_empty.Show(empty)
         self.file_list.Show(not empty)
         if empty:
             self.file_empty.Layout()
-        self.file_count.SetLabel(f"{len(self.file_items)} 项" if ready else "")
+        self.file_count.SetLabel((f"已选 {count} 项 / 共 {len(self.file_items)} 项" if multi else f"{len(self.file_items)} 项") if ready else "")
         self.file_list.GetParent().Layout()
 
     def render_files(self, selected=None):
         self.invalidate_file_thumbs()
+        self.file_selected_names.intersection_update(item["name"] for item in self.file_items)
         index = self.file_storage.GetSelection()
         root = self.storage_targets[index].get("root", "/sdcard") if 0 <= index < len(self.storage_targets) else "/sdcard"
         location = root
@@ -6827,6 +6939,10 @@ class Assistant(wx.Frame):
         width, height = self.file_location.GetTextExtent(self.file_location.GetLabelText())
         self.file_location.SetMinSize((min(self.FromDIP(285), width + self.FromDIP(2)), height))
         self.file_location.SetToolTip(location)
+        storage_id = self.selected_storage(self.file_storage)
+        matches = [(len(path), label) for label, path in FILE_SHORTCUTS
+                   if storage_id == "internal" and (self.file_path == path or self.file_path.startswith(path + "/"))]
+        self.file_shared.SetLabel(max(matches)[1] if matches else "快捷入口")
         view = self.file_list
         grid = view is self.file_grid
         view.Freeze()
@@ -6844,9 +6960,16 @@ class Assistant(wx.Frame):
                 view.Refresh()
             else:
                 view.reset(self.file_items.index(selected) if selected in self.file_items else wx.NOT_FOUND)
-                for index, item in enumerate(self.file_items):
-                    if not item["dir"] and Path(item["name"]).suffix.lower() in MEDIA_TYPES:
-                        self.file_thumb_rows.append((index, item["name"]))
+                if storage_id == "internal":
+                    context = self.file_context()
+                    for index, item in enumerate(self.file_items):
+                        if not item["dir"] and Path(item["name"]).suffix.lower() in MEDIA_TYPES:
+                            key = (*context, item["name"], item["size"], item.get("mtime"))
+                            if key in self.file_thumb_cache:
+                                self.file_thumb_cache.move_to_end(key)
+                                view.thumbs[index] = self.file_thumb_cache[key]
+                            else:
+                                self.file_thumb_rows.append((index, key))
         finally:
             view.Thaw()
         self.update_file_actions()
@@ -6858,29 +6981,34 @@ class Assistant(wx.Frame):
 
     def fetch_file_thumbs(self):
         if (self.closing or self.pending or self.file_thumb_pending or not self.file_thumb_rows
-                or not self.file_ready or self.file_list is not self.file_grid or self.book.GetSelection() != FILES_PAGE):
+                or not self.file_ready or not self.token or self.token != self.file_token
+                or self.file_list is not self.file_grid or self.book.GetSelection() != FILES_PAGE):
             return
         epoch = self.file_thumb_epoch
-        token, path, _ = self.file_context()
-        rows = [self.file_thumb_rows.popleft() for _ in range(min(12, len(self.file_thumb_rows)))]
-        names = [name for _, name in rows]
+        context = self.file_context()
+        token, path, storage = context
+        if storage != "internal":
+            return
+        rows = [self.file_thumb_rows.popleft() for _ in range(min(6, len(self.file_thumb_rows)))]
+        names = [key[3] for _, key in rows]
         self.file_thumb_pending = True
         result = self.thumb_worker.submit(desk.thumbs, token, path, *names)
-        result.add_done_callback(lambda future: wx.CallAfter(self.finish_file_thumbs, future, epoch, rows))
+        result.add_done_callback(lambda future: wx.CallAfter(self.finish_file_thumbs, future, epoch, context, rows))
 
-    def finish_file_thumbs(self, future, epoch, rows):
+    def finish_file_thumbs(self, future, epoch, context, rows):
         self.file_thumb_pending = False
         if self.closing:
             return
-        if epoch == self.file_thumb_epoch and self.file_list is self.file_grid:
+        if (epoch == self.file_thumb_epoch and context == self.file_context() and context[0] == self.token
+                and self.file_list is self.file_grid):
             try:
                 images = future.result()["images"]
             except (OSError, RuntimeError, ValueError):
                 self.file_thumb_rows.clear()
             else:
                 view = self.file_grid
-                for index, name in rows:
-                    encoded = images.get(name)
+                for index, key in rows:
+                    encoded = images.get(key[3])
                     if not isinstance(encoded, str) or not encoded or len(encoded) > 512 * 1024:
                         continue
                     try:
@@ -6889,23 +7017,24 @@ class Assistant(wx.Frame):
                         if image.IsOk():
                             preview_width = view.FromDIP(148) - 2 * view.card_inset
                             ratio = min(preview_width / image.Width, view.preview_height / image.Height)
-                            view.thumbs[index] = wx.Bitmap(image.Scale(max(1, round(image.Width * ratio)),
+                            bitmap = wx.Bitmap(image.Scale(max(1, round(image.Width * ratio)),
                                                                        max(1, round(image.Height * ratio)),
                                                                        wx.IMAGE_QUALITY_HIGH))
-                            view.Refresh()
+                            view.thumbs[index] = bitmap
+                            self.file_thumb_cache[key] = bitmap
+                            self.file_thumb_cache.move_to_end(key)
+                            while len(self.file_thumb_cache) > 384:
+                                self.file_thumb_cache.popitem(last=False)
                     except (ValueError, wx.wxAssertionError):
                         continue
+                view.Refresh()
         if not self.advance_cleanup():
             self.fetch_file_thumbs()
 
     def show_file_shortcuts(self, event, *, media=False):
         token = self.token
         button = self.headset_media if media else self.file_shared
-        captures = (("截图", "DCIM/Screenshots"), ("录屏", "DCIM/ScreenRecording"))
-        choices = captures if media else (("VR LinkDesk 文件夹", LINKDESK_FOLDER),
-                   ("相册", "DCIM"), *captures,
-                   ("下载", "Download"), ("文档", "Documents"), ("图片", "Pictures"),
-                   ("视频", "Movies"), ("音乐", "Music"))
+        choices = FILE_SHORTCUTS[2:4] if media else FILE_SHORTCUTS
         menu = wx.Menu()
         try:
             for label, path in choices:
@@ -6925,6 +7054,7 @@ class Assistant(wx.Frame):
                 or self.selected_storage(self.file_storage) != "internal"):
             return
         self.file_items = items
+        self.file_directory_cache[(token, "", "internal")] = items
         self.file_ready = True
         self.file_refresh_needed = False
         if self.book.GetSelection() == FILES_PAGE:
@@ -6932,30 +7062,49 @@ class Assistant(wx.Frame):
         self.render_files()
 
     def load_files(self, path, *, notify=False, storage=None):
-        if not self.token or self.pending or self.closing:
+        if (not self.token or self.closing or (self.pending and self.pending is not self.file_request
+                                              and self.pending_quiet_status is not True)):
             if notify and not self.closing:
                 self.toast("请等待当前操作结束并确认头显已连接。", info=True)
             return
         token = self.token
         target_storage = storage or self.selected_storage(self.file_storage)
-        self.file_refresh_needed = False
-        self.invalidate_file_thumbs()
-
-        def done(value, error):
-            if token != self.token or token != self.file_token:
-                return
-            if error:
-                self.toast(error, True)
-                if path == self.file_path and target_storage == self.selected_storage(self.file_storage):
-                    self.file_ready = False
-                    self.file_items = []
-                self.render_files(self.selected_file())
-                return
+        context = (token, path, target_storage)
+        changed = context != self.file_context()
+        self.clear_file_selection()
+        if changed:
             if target_storage in self.storage_ids:
                 self.file_storage.SetSelection(self.storage_ids.index(target_storage))
             self.file_path = path
+            self.file_items = self.file_directory_cache.get(context, [])
+            if context in self.file_directory_cache:
+                self.file_directory_cache.move_to_end(context)
+        elif notify:
+            for key in list(self.file_thumb_cache):
+                if key[:3] == context:
+                    del self.file_thumb_cache[key]
+        self.file_ready = False
+        self.file_refresh_needed = True
+        self.file_route_generation += 1
+        generation = self.file_route_generation
+        self.render_files()
+
+        def done(value, error):
+            if generation != self.file_route_generation or context != self.file_context() or token != self.token:
+                if self.file_next_route is not None:
+                    next_route, self.file_next_route = self.file_next_route, None
+                    next_route()
+                return
+            if error:
+                self.toast(error, True)
+                self.update_file_actions()
+                return
             self.file_ready = True
             self.file_items = value["items"]  # device_files.list_items already sorts directories first.
+            self.file_directory_cache[context] = self.file_items
+            self.file_directory_cache.move_to_end(context)
+            while len(self.file_directory_cache) > 64:
+                self.file_directory_cache.popitem(last=False)
             if not path and target_storage == "internal":
                 self.cleanup.cancel_root_read()
                 self.cleanup.protected.children[""] = self.file_items
@@ -6964,11 +7113,23 @@ class Assistant(wx.Frame):
                 self.cleanup.update_protection_view()
             self.render_files()
 
-        if not path and target_storage == "internal" and not notify and self.cleanup.root_read is not None:
-            self.submit(self.cleanup.root_read.result, done, refresh_status=False, loading="files")
-            return
-        self.submit(lambda: desk.files(token, "list", path, storage=target_storage), done,
-                    refresh_status=False, loading="files")
+        def request():
+            if self.closing or generation != self.file_route_generation or token != self.token or context != self.file_context():
+                return
+            if self.pending:
+                if self.pending is self.file_request:
+                    self.file_next_route = request
+                elif self.pending_quiet_status is True:
+                    self.quiet_status_action = request
+                return
+            self.file_refresh_needed = False
+            if not path and target_storage == "internal" and not notify and self.cleanup.root_read is not None:
+                self.submit(self.cleanup.root_read.result, done, refresh_status=False, loading="files")
+            else:
+                self.submit(lambda: desk.files(token, "list", path, storage=target_storage), done,
+                            refresh_status=False, loading="files")
+
+        request()
         return True
 
     def drag_file(self, view, index):
@@ -7122,6 +7283,9 @@ class Assistant(wx.Frame):
         def done(result, error):
             if context != self.file_context():
                 return
+            self.invalidate_file_thumbs()
+            self.file_thumb_cache.clear()
+            self.file_directory_cache.clear()
             self.file_refresh_needed = True
             if storage == "internal":
                 self.cleanup.invalidate_protection_tree()
@@ -7165,6 +7329,64 @@ class Assistant(wx.Frame):
             if dlg.ShowModal() == wx.ID_YES and self.file_change(context, "delete", path, "已删除"):
                 return
         self.advance()
+
+    def batch_file_change(self, action):
+        context = self.file_context()
+        if not self.file_multi_mode or not self.check_file_context(context):
+            return
+        items = [{"path": self.child_file_path(item["name"]), "dir": item["dir"]}
+                 for item in self.file_items if item["name"] in self.file_selected_names]
+        if not items:
+            return
+        self.poll.Stop()
+        self.file_picker_open = True
+        destination = ""
+        accepted = False
+        try:
+            if action == "batch-download":
+                with wx.DirDialog(self, "选择下载到的电脑目录", style=wx.DD_DEFAULT_STYLE | wx.DD_DIR_MUST_EXIST) as dlg:
+                    accepted = dlg.ShowModal() == wx.ID_OK
+                    if accepted:
+                        destination = dlg.GetPath()
+            else:
+                with wx.MessageDialog(self, f"永久删除选中的 {len(items)} 项？所选文件夹中的全部内容也将删除，删除后无法恢复。",
+                                      "确认批量删除", wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING) as dlg:
+                    dlg.SetYesNoLabels("删除", "取消")
+                    accepted = dlg.ShowModal() == wx.ID_YES
+        finally:
+            self.file_picker_open = False
+        if not accepted or not self.check_file_context(context):
+            self.advance()
+            return
+        token, _, storage = context
+        deleting = action == "batch-delete"
+        verb = "删除" if deleting else "下载"
+        payload = json.dumps(items, ensure_ascii=False, separators=(",", ":"))
+
+        def done(result, error):
+            if context != self.file_context():
+                return
+            self.file_selected_names.clear()
+            if deleting:
+                self.invalidate_file_thumbs()
+                self.file_thumb_cache.clear()
+                self.file_directory_cache.clear()
+                self.file_refresh_needed = True
+                if storage == "internal":
+                    self.cleanup.invalidate_protection_tree()
+            self.update_file_actions()
+            self.file_list.Refresh()
+            if error:
+                self.toast(error, True)
+                return
+            succeeded, failed = result["succeeded"], result["failed"]
+            if failed:
+                self.file_refresh_needed = True
+            self.toast(f"已{verb} {succeeded} 项，失败 {failed} 项" if failed else f"已{verb} {succeeded} 项", bool(failed))
+
+        self.toast(f"正在{verb} {len(items)} 项…", info=True)
+        self.submit(lambda: desk.files(token, action, payload, destination, storage), done,
+                    log=("文件管理", f"批量{verb}头显文件"))
 
     def download_file(self, event):
         context = self.file_context()
@@ -7211,6 +7433,9 @@ class Assistant(wx.Frame):
         def done(value, error):
             if context == self.file_context():
                 if action not in ("download", "archive"):
+                    self.invalidate_file_thumbs()
+                    self.file_thumb_cache.clear()
+                    self.file_directory_cache.clear()
                     self.file_refresh_needed = True
                     if storage == "internal":
                         self.cleanup.invalidate_protection_tree()
@@ -9439,6 +9664,11 @@ class Assistant(wx.Frame):
             self.cleanup.reset(self.token)
         if self.file_token != self.token:
             self.close_file_preview()
+            self.clear_file_selection()
+            self.file_thumb_cache.clear()
+            self.file_directory_cache.clear()
+            self.file_route_generation += 1
+            self.file_next_route = None
             self.file_token = self.token
             self.file_path = ""
             self.file_items = []

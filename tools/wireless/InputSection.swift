@@ -9,14 +9,12 @@ struct InputSection: View {
         HStack(spacing:10) {
             Text("输入设备").fixedSize()
             HStack(spacing:10) {
-            Picker("选择设备",selection:$model.selectedMicrophoneID) {
-                if model.selectedInput == nil {
-                    Text(model.inputLocked ? "等待设备重连" : "设备未连接").tag(model.selectedMicrophoneID)
+            DeskDropdown(title:model.selectedInput?.name ?? (model.inputLocked ? "等待设备重连" : "设备未连接"),
+                         field:true,width:.infinity,choices:model.microphoneDevices.map { device in
+                DeskDropdownChoice(title:device.name,selected:device.key == model.selectedMicrophoneID) {
+                    model.selectedMicrophoneID = device.key
                 }
-                ForEach(model.microphoneDevices) { device in
-                    Text(device.name).lineLimit(1).truncationMode(.middle).tag(device.key)
-                }
-            }.labelsHidden().pickerStyle(.menu).buttonStyle(.borderless).deskField().deskHover()
+            })
                 .disabled(model.recoveringMicrophone || model.inputLocked || model.microphoneDevices.isEmpty)
                 .accessibilityLabel("选择设备").help(model.inputLocked ? "请先解除锁定再选择其他设备" : "选择输入设备")
             let lockAction = model.inputLocked ? "解锁设备" : "锁定设备"

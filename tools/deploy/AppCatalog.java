@@ -152,18 +152,32 @@ public final class AppCatalog {
         File root = new File("/sdcard").getCanonicalFile();
         File dir = new File(root, args.getString(0));
         if (!dir.equals(dir.getCanonicalFile())) return;
-        for (int i = 1; i < args.length() && i <= 12; i++) {
-            try {
+        // Limit concurrent hardware decoders. A bad video must not block
+        // thumbnails for the rest of the batch.
+        java.util.concurrent.ExecutorService workers = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            for (int i = 1; i < args.length() && i <= 12; i++) {
                 File file = new File(dir, args.getString(i));
-                if (!file.isFile() || !file.equals(file.getCanonicalFile())) continue;
-                Bitmap frame = mediaFrame(file);
-                if (frame == null) continue;
-                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-                if (frame.compress(Bitmap.CompressFormat.JPEG, 82, bytes))
-                    System.out.println((i - 1) + ":" + Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP));
-                frame.recycle();
-            } catch (Exception ignored) { /* Keep the file type icon when the device cannot decode this item. */ }
+                int index = i - 1;
+                workers.execute(() -> printFrame(file, index));
+            }
+        } finally {
+            workers.shutdown();
+            workers.awaitTermination(30, java.util.concurrent.TimeUnit.SECONDS);
         }
+    }
+
+    private static void printFrame(File file, int index) {
+        Bitmap frame = null;
+        try {
+            if (!file.isFile() || !file.equals(file.getCanonicalFile())) return;
+            frame = mediaFrame(file);
+            if (frame == null) return;
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            if (frame.compress(Bitmap.CompressFormat.JPEG, 82, bytes))
+                System.out.println(index + ":" + Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP));
+        } catch (Exception ignored) { /* Keep the file type icon for unsupported media. */ }
+        finally { if (frame != null) frame.recycle(); }
     }
 
     // Never traverse private data, follow symlinks or send file contents to the host.

@@ -2371,7 +2371,15 @@ final class Model: ObservableObject {
     private var appsRequest = UUID()
     private var appsRequestTarget: String?
     @Published private(set) var appsAttemptedFor: String?
-    fileprivate var directorySnapshot: (target:String, storage:String, path:String, items:[RemoteFile], thumbnails:[Data:NSImage])?
+    fileprivate var directorySnapshot: (target:String, storage:String, path:String, items:[RemoteFile])?
+    fileprivate var directoryCache: [FileDirectoryKey:[RemoteFile]] = [:]
+    @Published fileprivate var directoryGeneration = UUID()
+    fileprivate let fileThumbnails: NSCache<NSString,NSImage> = {
+        let cache = NSCache<NSString,NSImage>()
+        cache.countLimit = 256
+        cache.totalCostLimit = 48 * 1024 * 1024
+        return cache
+    }()
     @Published fileprivate var protectedListings: [Data:[RemoteFile]] = [:]
     @Published fileprivate var expandedFolders: Set<Data> = []
 
@@ -2388,7 +2396,7 @@ final class Model: ObservableObject {
                 defer { self.rootRead = nil }
                 guard self.link.target == target, let items else { return }
                 self.protectedListings[Data()] = items
-                self.directorySnapshot = (target, "internal", "", items, [:])
+                if self.directorySnapshot == nil { self.directorySnapshot = (target, "internal", "", items) }
             }
         }
     }
@@ -2396,6 +2404,9 @@ final class Model: ObservableObject {
     func invalidateDirectories() {
         rootRead = nil
         directorySnapshot = nil
+        directoryGeneration = UUID()
+        directoryCache.removeAll()
+        fileThumbnails.removeAllObjects()
         protectedListings.removeAll()
         expandedFolders.removeAll()
     }
@@ -3110,7 +3121,7 @@ final class Model: ObservableObject {
             do {
                 struct Reply: Decodable { let count:Int }
                 let reply = try JSONDecoder().decode(Reply.self,from:Self.run([operation,target],script:"desk.py"))
-                DispatchQueue.main.async { self.pendingAction = nil; self.fileBusy = false; self.toast("已清理 \(reply.count) 个文件") }
+                DispatchQueue.main.async { self.invalidateDirectories(); self.pendingAction = nil; self.fileBusy = false; self.toast("已清理 \(reply.count) 个文件") }
             } catch { DispatchQueue.main.async { self.pendingAction = nil; self.fileBusy = false; self.toast(error.localizedDescription,error:true) } }
         }
     }
@@ -3684,22 +3695,12 @@ struct DevicePage: View {
         return VStack(alignment:.leading,spacing:8) {
             if offlineRecord { Text("上次读取").font(.caption).foregroundStyle(.secondary) }
             if choices.count > 1 {
-                Menu {
-                    ForEach(choices,id:\.token) { choice in
-                        Button {
-                            model.perform("select-usb",token:choice.token)
-                        } label: {
-                            let name = "\(choice.brand) \(choice.model) · \(choice.serial)"
-                            if model.link.usbConnected && model.link.target == choice.token {
-                                Label(name,systemImage:"checkmark")
-                            } else {
-                                Text(verbatim:name)
-                            }
-                        }
+                DeskDropdown(title:"选择头显",field:true,choices:choices.map { choice in
+                    DeskDropdownChoice(title:"\(choice.brand) \(choice.model) · \(choice.serial)",
+                                       selected:model.link.usbConnected && model.link.target == choice.token) {
+                        model.perform("select-usb",token:choice.token)
                     }
-                } label: { Text("选择头显") }
-                .menuStyle(.borderlessButton).menuIndicator(.visible)
-                .fixedSize().deskField().deskHover()
+                })
                 .disabled(input.controlsBlocked || direct.status?.awaitingConfirmation == true)
             }
             HStack(alignment:.firstTextBaseline,spacing:20) {
@@ -4080,6 +4081,7 @@ private struct KeepHeadsetAwake: View {
 
 private struct RemoteFile: Decodable, Identifiable {
     let name: String, dir: Bool, size: Int64
+    let mtime: String?
     var id: Data { Data(name.utf8) }
     var media: Bool {
         guard !dir, let type = UTType(filenameExtension:(name as NSString).pathExtension) else { return false }
@@ -4096,7 +4098,7 @@ private struct RemoteFile: Decodable, Identifiable {
         struct Tree: Decodable { let items:[Entry] }
         let data = try Model.run(["files",target,"tree",directory,"","internal"],script:"desk.py")
         return try JSONDecoder().decode(Tree.self,from:data).items
-            .map { RemoteFile(name:$0.name,dir:$0.dir,size:-1) }.sorted(by:ordered)
+            .map { RemoteFile(name:$0.name,dir:$0.dir,size:-1,mtime:nil) }.sorted(by:ordered)
     }
 
     private static func ordered(_ a:RemoteFile, _ b:RemoteFile) -> Bool {
@@ -4106,6 +4108,25 @@ private struct RemoteFile: Decodable, Identifiable {
     static func decodeListing(_ data:Data) throws -> [RemoteFile] {
         struct Listing: Decodable { let items:[RemoteFile] }
         return try JSONDecoder().decode(Listing.self,from:data).items.sorted(by:ordered)
+    }
+}
+
+private struct FileDirectoryKey: Hashable {
+    let target: String, storage: String, path: String
+
+    static func == (left:Self, right:Self) -> Bool {
+        left.target == right.target && left.storage == right.storage && left.path.utf8.elementsEqual(right.path.utf8)
+    }
+
+    func hash(into hasher:inout Hasher) {
+        hasher.combine(target)
+        hasher.combine(storage)
+        hasher.combine(Data(path.utf8))
+    }
+
+    func thumbnail(_ item:RemoteFile) -> NSString {
+        let fields = [target,storage,path,item.name,String(item.size),item.mtime ?? ""].joined(separator:"\u{0}")
+        return Data(fields.utf8).base64EncodedString() as NSString
     }
 }
 
@@ -4313,6 +4334,16 @@ private struct FileBrowser: View {
     @State private var moving: RemoteFile?
     @State private var origin = ""
     @State private var copying = false
+    @State private var selecting = false
+    @State private var selection: Set<Data> = []
+    @State private var batchDeletion = false
+    private var selectedItems: [RemoteFile] { items.filter { selection.contains($0.id) } }
+    private var allSelected: Bool { !items.isEmpty && selection.count == items.count }
+    private var currentShortcut: String {
+        guard storageID == "internal" else { return "快捷入口" }
+        return Self.shortcuts.filter { path == $0.path || path.hasPrefix($0.path + "/") }
+            .max(by: { $0.path.count < $1.path.count })?.name ?? "快捷入口"
+    }
     private var visibleItems:[RemoteFile] {
         moving == nil ? items : items.filter { $0.dir && child($0.name) != moveSource }
     }
@@ -4322,18 +4353,30 @@ private struct FileBrowser: View {
 
     private func fetchThumbnails() async {
         let version = revision
+        let generation = model.directoryGeneration
+        let key = FileDirectoryKey(target:target,storage:storageID,path:path)
+        guard key.storage == "internal" else { return }
         let media = items.filter { $0.media && thumbnails[$0.id] == nil }
         for start in stride(from:0,to:media.count,by:12) {
-            guard !Task.isCancelled, version == revision else { return }
+            guard !Task.isCancelled, version == revision, generation == model.directoryGeneration else { return }
             let batch = media[start..<min(start+12,media.count)]
-            let images = await ThumbnailReader.shared.read(target,path,batch.map(\.name))
-            guard !Task.isCancelled, version == revision, target == model.link.target else { return }
+            let images = await ThumbnailReader.shared.read(key.target,key.path,batch.map(\.name))
+            guard !Task.isCancelled, version == revision, generation == model.directoryGeneration, target == model.link.target else { return }
             for item in batch {
                 if let encoded = images[item.name], let data = Data(base64Encoded:encoded), let image = NSImage(data:data) {
                     thumbnails[item.id] = image
+                    model.fileThumbnails.setObject(image,forKey:key.thumbnail(item),cost:data.count + Int(image.size.width * image.size.height) * 4)
                 }
             }
         }
+    }
+
+    private func cachedThumbnails(_ files:[RemoteFile], key:FileDirectoryKey) -> [Data:NSImage] {
+        guard key.storage == "internal" else { return [:] }
+        return Dictionary(uniqueKeysWithValues:files.compactMap { item in
+            guard item.media, let image = model.fileThumbnails.object(forKey:key.thumbnail(item)) else { return nil }
+            return (item.id,image)
+        })
     }
 
     private func relocate(_ source:String, to directory:String, returning:String, copy:Bool = false) {
@@ -4353,7 +4396,7 @@ private struct FileBrowser: View {
     }
 
     private func drop(_ urls:[URL], into folder:RemoteFile) -> Bool {
-        guard !blocked, moving == nil else { return false }
+        guard !blocked, !readingDirectory, !selecting, moving == nil else { return false }
         if urls.count == 1, let source = items.first(where:{ dragURL($0) == urls[0] }) {
             guard source.id != folder.id else { return false }
             relocate(child(source.name),to:child(folder.name),returning:path)
@@ -4370,6 +4413,8 @@ private struct FileBrowser: View {
     @State private var directoryAttempted = false
     @State private var waitingForInitialLoad = true
     @State private var readingDirectory = false
+    @State private var directoryRequest = UUID()
+    @State private var displayedGeneration: UUID?
     @State private var creating = false
     @State private var folderName = ""
     @State private var deletion: RemoteFile?
@@ -4387,7 +4432,7 @@ private struct FileBrowser: View {
     }
 
     private func perform(_ title:String? = nil, temporary:URL? = nil, mutating:Bool = false, work:@escaping () throws -> Data, done:@escaping (Data) throws -> Void) {
-        guard active, !blocked else { return }
+        guard active, !blocked, !readingDirectory else { return }
         if mutating { model.invalidateDirectories() }
         waitingForInitialLoad = false
         readingDirectory = true
@@ -4405,24 +4450,65 @@ private struct FileBrowser: View {
                 }
                 directoryAttempted = true
                 do { try done(result.get()) }
-                catch { model.toast(error.localizedDescription,error:true) }
+                catch {
+                    model.toast(error.localizedDescription,error:true)
+                    if mutating { load(path) }
+                }
             }
         }
     }
 
     private func load(_ directory:String, storage:String? = nil) {
+        guard active, !blocked else { return }
         let selectedStorage = storage ?? storageID
-        perform {
-            try Model.run(["files",target,"list",directory,"",selectedStorage],script:"desk.py")
-        } done: { data in
-            items = try RemoteFile.decodeListing(data)
-            thumbnails = [:]
-            revision = UUID()
-            storageID = selectedStorage
-            path = directory
-            loaded = true
-            model.directorySnapshot = (target, selectedStorage, directory, items, [:])
-            if selectedStorage == "internal" && directory.isEmpty { model.protectedListings[Data()] = items }
+        let key = FileDirectoryKey(target:target,storage:selectedStorage,path:directory)
+        let request = UUID()
+        let generation = model.directoryGeneration
+        directoryRequest = request
+        displayedGeneration = generation
+        revision = request
+        selection.removeAll()
+        storageID = selectedStorage
+        path = directory
+        waitingForInitialLoad = false
+        directoryAttempted = false
+        readingDirectory = true
+        var cached = model.directoryCache[key]
+        if cached == nil, let snapshot = model.directorySnapshot,
+           snapshot.target == target && snapshot.storage == selectedStorage && snapshot.path.utf8.elementsEqual(directory.utf8) {
+            cached = snapshot.items
+        }
+        items = cached ?? []
+        thumbnails = cachedThumbnails(items,key:key)
+        loaded = cached != nil
+        DispatchQueue.global(qos:.userInitiated).async {
+            let result = Result { try RemoteFile.listing(target:target,directory:directory,storage:selectedStorage) }
+            DispatchQueue.main.async {
+                guard active, directoryRequest == request, model.link.target == target, model.ready else { return }
+                readingDirectory = false
+                guard generation == model.directoryGeneration else {
+                    items = []; thumbnails = [:]; loaded = false
+                    return
+                }
+                directoryAttempted = true
+                switch result {
+                case .success(let files):
+                    items = files
+                    thumbnails = cachedThumbnails(files,key:key)
+                    loaded = true
+                    if model.directoryCache.count >= 32, model.directoryCache[key] == nil,
+                       let evicted = model.directoryCache.keys.first { model.directoryCache.removeValue(forKey:evicted) }
+                    model.directoryCache[key] = files
+                    model.directorySnapshot = (target, selectedStorage, directory, files)
+                    if selectedStorage == "internal" && directory.isEmpty { model.protectedListings[Data()] = files }
+                case .failure(let error):
+                    items = []; thumbnails = [:]; loaded = false; selection.removeAll()
+                    model.directoryCache.removeValue(forKey:key)
+                    if let snapshot = model.directorySnapshot, snapshot.target == target,
+                       snapshot.storage == selectedStorage, snapshot.path.utf8.elementsEqual(directory.utf8) { model.directorySnapshot = nil }
+                    model.toast(error is DecodingError ? "无法读取目录列表，请重试。" : error.localizedDescription,error:true)
+                }
+            }
         }
     }
 
@@ -4437,12 +4523,7 @@ private struct FileBrowser: View {
         }
         guard let cached = model.directorySnapshot, cached.target == target,
               model.storages.contains(where: { $0.id == cached.storage }) else { load(""); return }
-        storageID = cached.storage
-        path = cached.path
-        items = cached.items
-        thumbnails = cached.thumbnails
-        loaded = true
-        waitingForInitialLoad = false
+        load(cached.path,storage:cached.storage)
     }
 
     private func change(_ action:String, name:String) {
@@ -4456,7 +4537,7 @@ private struct FileBrowser: View {
     }
 
     private func upload(_ urls:[URL], to directory:String) -> Bool {
-        guard loaded, !blocked, moving == nil else { return false }
+        guard loaded, !readingDirectory, !blocked, !selecting, moving == nil else { return false }
         guard !urls.isEmpty, urls.allSatisfy({ url in
             guard url.isFileURL,
                   let info = try? url.resourceValues(forKeys:[.isRegularFileKey,.isDirectoryKey,.isSymbolicLinkKey])
@@ -4481,6 +4562,7 @@ private struct FileBrowser: View {
     }
 
     private func download(_ item:RemoteFile, previewing:Bool) {
+        guard loaded, !readingDirectory else { return }
         let destination:URL
         if previewing {
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -4510,6 +4592,61 @@ private struct FileBrowser: View {
         }
     }
 
+    private func toggleSelection(_ item:RemoteFile) {
+        guard !readingDirectory else { return }
+        if !selection.insert(item.id).inserted { selection.remove(item.id) }
+    }
+
+    private func batch(_ deleting:Bool) {
+        struct Entry: Encodable { let path:String, dir:Bool }
+        struct Reply: Decodable { let succeeded:Int, failed:Int }
+        guard loaded, !readingDirectory, !blocked, !selectedItems.isEmpty else { return }
+        let entries = selectedItems.map { Entry(path:child($0.name),dir:$0.dir) }
+        let volume = storageID
+        var destination = ""
+        if !deleting {
+            let panel = NSOpenPanel()
+            panel.canChooseDirectories = true
+            panel.canChooseFiles = false
+            panel.canCreateDirectories = true
+            panel.prompt = "保存"
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            destination = url.path
+        }
+        let action = deleting ? "删除" : "下载"
+        let encoder = JSONEncoder()
+        var batches:[(payload:String,count:Int)] = []
+        var parts:[String] = []
+        var bytes = 2
+        for entry in entries {
+            guard let data = try? encoder.encode(entry) else { return }
+            if bytes + data.count + 1 > 64 * 1024 || parts.count == 100 {
+                batches.append(("[" + parts.joined(separator:",") + "]",parts.count))
+                parts = []; bytes = 2
+            }
+            parts.append(String(decoding:data,as:UTF8.self)); bytes += data.count + 1
+        }
+        if !parts.isEmpty { batches.append(("[" + parts.joined(separator:",") + "]",parts.count)) }
+        perform("正在批量\(action)（共 \(entries.count) 项）",mutating:deleting) {
+            var succeeded = 0
+            for batch in batches {
+                do {
+                    let result = try Model.run(["files",target,deleting ? "batch-delete" : "batch-download",batch.payload,destination,volume],script:"desk.py")
+                    let reply = try JSONDecoder().decode(Reply.self,from:result)
+                    guard reply.succeeded >= 0, reply.succeeded <= batch.count, reply.failed == batch.count - reply.succeeded else { break }
+                    succeeded += reply.succeeded
+                } catch { break }
+            }
+            return Data(String(succeeded).utf8)
+        } done: { data in
+            let succeeded = Int(String(decoding:data,as:UTF8.self)) ?? 0
+            let failed = entries.count - succeeded
+            selection.removeAll()
+            model.toast("已\(action) \(succeeded) 项" + (failed == 0 ? "" : "，\(failed) 项未完成"),error:failed != 0)
+            if deleting || failed > 0 { load(path) }
+        }
+    }
+
     private static func clean(_ url:URL) {
         try? FileManager.default.removeItem(at:url)
         _ = rmdir(url.deletingLastPathComponent().path)
@@ -4519,15 +4656,9 @@ private struct FileBrowser: View {
         VStack(spacing:12) {
             HStack(spacing:DeskControlStyle.actionGap) {
                 let storageName = model.storages.first { $0.id == storageID }?.name ?? "内部存储"
-                Menu {
-                    Picker("存储位置",selection:Binding(get:{ storageID },set:{ load("",storage:$0) })) {
-                        ForEach(model.storages) { Text($0.name).tag($0.id) }
-                    }.pickerStyle(.inline)
-                } label: {
-                    Text(storageName)
-                }
-                .menuStyle(.borderlessButton).menuIndicator(.visible)
-                .fixedSize().deskField().deskHover().disabled(moving != nil)
+                DeskDropdown(title:storageName,field:true,choices:model.storages.map { storage in
+                    DeskDropdownChoice(title:storage.name,selected:storage.id == storageID) { load("",storage:storage.id) }
+                }).disabled(moving != nil)
                 .accessibilityLabel("存储位置").accessibilityValue(storageName).help(storageName)
                 Spacer(minLength:0)
                 Button { load(path) } label:{ Image(deskName:"arrow.clockwise") }
@@ -4535,26 +4666,18 @@ private struct FileBrowser: View {
                 if moving != nil {
                     DeskAction("根目录",icon:"folder") { load("") }.disabled(path.isEmpty)
                 } else {
-                    Menu {
-                        ForEach(Self.shortcuts, id: \.path) { entry in
-                            Button(entry.name) { load(entry.path, storage:"internal") }
-                        }
-                    } label: {
-                        Label("快捷入口",deskImage:"tray")
-                    }
-                    .menuStyle(.borderlessButton).menuIndicator(.visible)
-                    .font(.system(size:13,weight:.medium)).fixedSize()
-                    .padding(.horizontal,10).frame(height:DeskControlStyle.height)
-                    .background(Color.secondary.opacity(0.10),in:RoundedRectangle(cornerRadius:7))
-                    .deskHover(radius:7).help("打开头显内部存储中的常用文件夹")
-                    DeskAction("新建文件夹",icon:"folder.badge.plus") { folderName = ""; creating = true }.disabled(!loaded)
+                    DeskDropdown(title:currentShortcut,icon:"tray",width:180,choices:Self.shortcuts.map { entry in
+                        DeskDropdownChoice(title:entry.name,selected:currentShortcut == entry.name) { load(entry.path,storage:"internal") }
+                    }).help(currentShortcut + " · 打开头显内部存储中的常用文件夹")
+                    .accessibilityLabel("快捷入口").accessibilityValue(currentShortcut)
+                    DeskAction("新建文件夹",icon:"folder.badge.plus") { folderName = ""; creating = true }.disabled(!loaded || readingDirectory || selecting)
                     DeskAction("上传文件",icon:"arrow.up.circle",prominent:true) {
                         let panel = NSOpenPanel()
                         panel.canChooseDirectories = true
                         panel.canChooseFiles = true
                         panel.allowsMultipleSelection = true
                         if panel.runModal() == .OK { _ = upload(panel.urls,to:path) }
-                    }.disabled(!loaded)
+                    }.disabled(!loaded || readingDirectory || selecting)
                 }
                 DeskViewSwitcher(grid: $grid)
             }.deskPagePadding()
@@ -4578,11 +4701,25 @@ private struct FileBrowser: View {
                     DeskAction(copying ? "复制到此" : "移动到此",prominent:true) {
                         relocate(moveSource,to:path,returning:origin,copy:copying)
                     }
-                        .disabled(path == origin)
+                        .disabled(path == origin || readingDirectory)
+                } else if selecting {
+                    DeskAction(allSelected ? "取消全选" : "全选") {
+                        if allSelected { selection.removeAll() } else { selection = Set(items.map(\.id)) }
+                    }.disabled(!loaded || readingDirectory || items.isEmpty)
+                    Text("已选 \(selection.count) 项").lineLimit(1)
+                    Spacer(minLength:0)
+                    DeskAction("下载",icon:"arrow.down",prominent:true) { batch(false) }
+                        .disabled(selection.isEmpty || readingDirectory)
+                    DeskAction("删除",icon:"trash",role:.destructive) { batchDeletion = true }
+                        .disabled(selection.isEmpty || readingDirectory)
+                    DeskAction("取消") { selecting = false; selection.removeAll() }
                 } else {
                     Text("拖入本机文件或文件夹即可上传，拖动头显内的项目到文件夹即可移动")
-                    Spacer()
+                        .lineLimit(1)
+                    Spacer(minLength:0)
                     if loaded { Text("\(items.count) 项") }
+                    DeskAction("多选",icon:"checkmark.square") { selecting = true }
+                        .disabled(!loaded || readingDirectory || items.isEmpty)
                 }
             }.foregroundStyle(.secondary).deskPagePadding()
             ScrollView {
@@ -4594,8 +4731,8 @@ private struct FileBrowser: View {
                     LazyVStack(spacing:0) { entries }
                 }
             }.deskScrollMargins().id(revision)
-            .task(id:grid && moving == nil && !blocked ? revision : nil) {
-                if grid && moving == nil && !blocked { await fetchThumbnails() }
+            .task(id:grid && moving == nil && !blocked && !readingDirectory ? revision : nil) {
+                if grid && moving == nil && !blocked && !readingDirectory { await fetchThumbnails() }
             }.deskListLoading(!loaded && !directoryAttempted && (readingDirectory || waitingForInitialLoad))
             .overlay {
                 if (!readingDirectory || directoryAttempted) && !waitingForInitialLoad && visibleItems.isEmpty && !blocked {
@@ -4606,18 +4743,19 @@ private struct FileBrowser: View {
         }.padding(.top,16).frame(maxWidth:.infinity,maxHeight:.infinity).contentShape(Rectangle()).disabled(blocked)
         .overlay { if hovering && hoveredFolder == nil { RoundedRectangle(cornerRadius:10).stroke(Color.accentColor,lineWidth:2).allowsHitTesting(false) } }
         .dropDestination(for:URL.self) { urls,_ in upload(urls,to:path) } isTargeted: {
-            hovering = $0 && !blocked && loaded && moving == nil
+            hovering = $0 && !blocked && loaded && !readingDirectory && !selecting && moving == nil
         }
         .onAppear { active = true; restoreDirectory() }
         .onChange(of:blocked) { _, busy in
             if active && !busy && waitingForInitialLoad { restoreDirectory() }
+            else if active && !busy && displayedGeneration != model.directoryGeneration { load(path) }
+        }
+        .onChange(of:model.directoryGeneration) { _, generation in
+            if active && !blocked && displayedGeneration != generation { load(path) }
         }
         .onDisappear {
             active = false
-            if let cached = model.directorySnapshot, cached.target == target,
-               cached.storage == storageID, cached.path == path {
-                model.directorySnapshot?.thumbnails = thumbnails
-            }
+            directoryRequest = UUID()
             if let preview { Self.clean(preview) }
             preview = nil
         }
@@ -4636,6 +4774,12 @@ private struct FileBrowser: View {
             Button("取消",role:.cancel) {}
             Button("删除",role:.destructive) { change("delete",name:item.name) }
         } message: { item in Text("将永久删除 \(location(child(item.name)))。仅可删除文件或空文件夹。") }
+        .alert("确认批量删除？",isPresented:$batchDeletion) {
+            Button("取消",role:.cancel) {}
+            Button("删除",role:.destructive) { batch(true) }
+        } message: {
+            Text("将永久删除所选 \(selection.count) 项，包括文件夹内的全部内容，无法恢复。")
+        }
         .alert("文件详情",isPresented:Binding(get:{detail != nil},set:{if !$0 { detail = nil }}),presenting:detail) { _ in
             Button("关闭",role:.cancel) {}
         } message: { item in
@@ -4645,7 +4789,7 @@ private struct FileBrowser: View {
 
     private var entries: some View {
         ForEach(visibleItems) { item in
-            if moving != nil {
+            if moving != nil || selecting || readingDirectory {
                 entry(item)
             } else if item.dir {
                 entry(item).draggable(dragURL(item))
@@ -4676,35 +4820,49 @@ private struct FileBrowser: View {
                     }.frame(maxWidth:.infinity).frame(height:100).clipShape(RoundedRectangle(cornerRadius:10))
                     HStack(spacing:8) {
                         name.frame(maxWidth:.infinity,alignment:.leading)
-                        Menu { actions(item) } label: { Image(deskName:"ellipsis.circle",side:18).frame(width:28,height:28).contentShape(Rectangle()) }
-                            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().deskHover(radius:14).accessibilityLabel("操作 " + item.name)
+                        if selecting { selectionMark(item) }
+                        else {
+                            Menu { actions(item) } label: { Image(deskName:"ellipsis.circle",side:18).frame(width:28,height:28).contentShape(Rectangle()) }
+                                .menuStyle(.borderlessButton).menuIndicator(.hidden).deskDropdownInk().fixedSize().deskHover(radius:14).accessibilityLabel("操作 " + item.name)
+                                .disabled(readingDirectory)
+                        }
                     }.frame(height:28)
                 }
                 .padding(.horizontal,10).padding(.vertical,8)
-                .contentShape(Rectangle()).contextMenu { actions(item) }
-                .onTapGesture(count:2) { open(item) }
-                .accessibilityAction(named:Text(item.dir ? "打开" : "详情")) {
-                    if item.dir { open(item) } else { detail = item }
+                .contentShape(Rectangle()).contextMenu { if !selecting && !readingDirectory { actions(item) } }
+                .onTapGesture(count:selecting ? 1 : 2) { if selecting { toggleSelection(item) } else { open(item) } }
+                .accessibilityAction(named:Text(selecting ? "选择" : item.dir ? "打开" : "详情")) {
+                    if selecting { toggleSelection(item) } else if item.dir { open(item) } else { detail = item }
                 }
             } else {
                 HStack(spacing:DeskControlStyle.actionGap) {
+                    if selecting { selectionMark(item) }
                     icon.font(.title2).frame(width:30)
                     name.frame(maxWidth:.infinity,alignment:.leading)
                     if !item.dir { Text(formattedSize(item)).foregroundStyle(.secondary) }
-                    if moving == nil {
-                        rowAction(item.dir ? "下载为 ZIP" : "下载",icon:"arrow.down",item:item) { download(item,previewing:false) }
-                        rowAction("复制",icon:"plus.square.on.square",item:item) { selectDestination(for:item,copy:true) }
-                        rowAction("移动",icon:"folder.move",item:item) { selectDestination(for:item,copy:false) }
-                        rowAction("详情",icon:"info.circle",item:item) { detail = item }
-                        rowAction("删除",icon:"trash",item:item,role:.destructive) { deletion = item }
+                    if moving == nil && !selecting {
+                        Group {
+                            rowAction(item.dir ? "下载为 ZIP" : "下载",icon:"arrow.down",item:item) { download(item,previewing:false) }
+                            rowAction("复制",icon:"plus.square.on.square",item:item) { selectDestination(for:item,copy:true) }
+                            rowAction("移动",icon:"folder.move",item:item) { selectDestination(for:item,copy:false) }
+                            rowAction("详情",icon:"info.circle",item:item) { detail = item }
+                            rowAction("删除",icon:"trash",item:item,role:.destructive) { deletion = item }
+                        }.disabled(readingDirectory)
                     }
                 }.padding(.vertical,10).contentShape(Rectangle())
-                .onTapGesture(count:2) { open(item) }
-                .accessibilityAction(named:Text(item.dir ? "打开" : "详情")) {
-                    if item.dir { open(item) } else { detail = item }
+                .onTapGesture(count:selecting ? 1 : 2) { if selecting { toggleSelection(item) } else { open(item) } }
+                .accessibilityAction(named:Text(selecting ? "选择" : item.dir ? "打开" : "详情")) {
+                    if selecting { toggleSelection(item) } else if item.dir { open(item) } else { detail = item }
                 }
             }
-        }.modifier(FileEntryHover(grid: grid, targeted: hoveredFolder == item.id))
+        }.modifier(FileEntryHover(grid: grid, targeted: hoveredFolder == item.id || selection.contains(item.id)))
+            .accessibilityAddTraits(selection.contains(item.id) ? .isSelected : [])
+    }
+
+    private func selectionMark(_ item:RemoteFile) -> some View {
+        Image(systemName:selection.contains(item.id) ? "checkmark.square.fill" : "square")
+            .font(.system(size:18)).foregroundStyle(selection.contains(item.id) ? Color.accentColor : Color.secondary)
+            .frame(width:28,height:28).accessibilityHidden(true)
     }
 
     private func open(_ item:RemoteFile) {
@@ -4830,7 +4988,7 @@ private struct StorageProtectionTree: View {
                     if directory.isEmpty {
                         rootFailed = false
                         if model.directorySnapshot == nil {
-                            model.directorySnapshot = (target, "internal", "", items, [:])
+                            model.directorySnapshot = (target, "internal", "", items)
                         }
                     }
                 case .failure(let error):
@@ -5316,6 +5474,68 @@ struct DeskAction: View {
     }
 }
 
+struct DeskDropdownChoice {
+    let title: String
+    var selected = false
+    let action: () -> Void
+}
+
+struct DeskDropdown: View {
+    let title: String
+    var icon: String? = nil
+    var field = false
+    var width: CGFloat? = nil
+    let choices: [DeskDropdownChoice]
+    @Environment(\.isEnabled) private var enabled
+    @State private var presented = false
+
+    var body: some View {
+        Button { presented.toggle() } label: {
+            HStack(spacing:8) {
+                if let icon { Image(deskName:icon) }
+                Text(title).lineLimit(1).truncationMode(.middle)
+                if width != nil { Spacer(minLength:2) }
+                Image(systemName:"chevron.down").font(.system(size:10,weight:.semibold))
+                    .accessibilityHidden(true)
+            }
+            .font(.system(size:13,weight:.medium))
+            .foregroundStyle(Color.primary)
+            .padding(.horizontal,10)
+            .frame(maxWidth:width,alignment:.leading)
+            .frame(height:DeskControlStyle.height)
+            .background(field ? Color(nsColor:.controlBackgroundColor) : Color.secondary.opacity(0.10),in:RoundedRectangle(cornerRadius:7))
+            .overlay { if field { RoundedRectangle(cornerRadius:7).strokeBorder(Color.accentColor.opacity(0.16)) } }
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain).fixedSize(horizontal:width == nil,vertical:true)
+            .deskHover(radius:7).opacity(enabled ? 1 : 0.43)
+            .accessibilityLabel(title).accessibilityAddTraits(.isButton)
+            .onChange(of:enabled) { _, value in if !value { presented = false } }
+            .popover(isPresented:$presented,attachmentAnchor:.rect(.bounds),arrowEdge:.bottom) {
+                let font = NSFont.systemFont(ofSize:13)
+                let contentWidth = choices.map { ($0.title as NSString).size(withAttributes:[.font:font]).width }.max() ?? 0
+                ScrollView {
+                    VStack(spacing:2) {
+                        ForEach(Array(choices.enumerated()),id:\.offset) { _, choice in
+                            Button {
+                                presented = false
+                                choice.action()
+                            } label: {
+                                HStack(spacing:8) {
+                                    Text(choice.title).font(.system(size:13)).lineLimit(1).truncationMode(.middle)
+                                    Spacer(minLength:8)
+                                    Image(systemName:"checkmark").foregroundStyle(Color.accentColor)
+                                        .opacity(choice.selected ? 1 : 0).accessibilityHidden(true)
+                                }.foregroundStyle(Color.primary).padding(.horizontal,8).frame(height:30)
+                                    .contentShape(Rectangle())
+                            }.buttonStyle(.plain).deskHover(radius:5).help(choice.title)
+                                .accessibilityAddTraits(choice.selected ? .isSelected : [])
+                        }
+                    }.padding(6)
+                }.frame(width:min(380,max(150,ceil(contentWidth)+50)),height:min(320,CGFloat(choices.count)*32+10))
+            }
+    }
+}
+
 struct DeskSwitch: View {
     var showHelp: (() -> Void)? = nil
     let title: String
@@ -5357,6 +5577,10 @@ extension View {
             .frame(height:DeskControlStyle.height)
             .background(Color(nsColor:.controlBackgroundColor),in:RoundedRectangle(cornerRadius:7))
             .overlay(RoundedRectangle(cornerRadius:7).strokeBorder(Color.accentColor.opacity(0.16)))
+    }
+
+    func deskDropdownInk() -> some View {
+        tint(.primary).foregroundStyle(.primary)
     }
 }
 
@@ -5819,10 +6043,11 @@ private struct Dashboard: View {
                         } else {
                             VStack(spacing:6) {
                                 HStack(spacing:DeskControlStyle.actionGap) {
-                                    Text("安装位置")
-                                    Picker("安装位置",selection:$model.selectedStorageID) {
-                                        ForEach(model.storages) { Text($0.name).tag($0.id) }
-                                    }.labelsHidden().pickerStyle(.menu).buttonStyle(.borderless).deskField().deskHover().frame(width:145)
+                                    Text("安装位置").fixedSize()
+                                    DeskDropdown(title:model.storages.first { $0.id == model.selectedStorageID }?.name ?? "内部存储",
+                                                 field:true,width:145,choices:model.storages.map { storage in
+                                        DeskDropdownChoice(title:storage.name,selected:storage.id == model.selectedStorageID) { model.selectedStorageID = storage.id }
+                                    }).accessibilityLabel("安装位置")
                                     Spacer(minLength:0)
                                     DeskAction("安装说明",icon:"questionmark.circle") { showInstallGuide = true }
                                         .sheet(isPresented:$showInstallGuide) { InstallGuide() }

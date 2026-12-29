@@ -135,6 +135,7 @@ app.whenReady().then(() => {
   const media = new CastMedia(browser, captures);
   let shooting = false;
   let screenshotWork;
+  let recordMenuOpen = false;
   let recordingBusy = false;
   let recordingWork;
   let askingToClose = false;
@@ -158,6 +159,7 @@ app.whenReady().then(() => {
   window.contentView.addChildView(view);
   window.contentView.addChildView(toolbar);
   window.contentView.addChildView(notice);
+  toolbar.setBackgroundColor('#00000000');
   let covering = true;
   let castNotice = '正在连接头显画面…';
   let castError = false;
@@ -167,8 +169,10 @@ app.whenReady().then(() => {
   const fit = () => {
     const [width, height] = window.getContentSize();
     const controlsHeight = 55;
+    // The menu is rendered above the fixed toolbar in its own transparent view.
+    const toolbarHeight = controlsHeight + (recordMenuOpen ? 120 : 0);
     view.setBounds({ x: 0, y: 0, width, height: height - controlsHeight });
-    toolbar.setBounds({ x: 0, y: height - controlsHeight, width, height: controlsHeight });
+    toolbar.setBounds({ x: 0, y: height - toolbarHeight, width, height: toolbarHeight });
     notice.setBounds(covering ? { x: 0, y: 0, width, height: height - controlsHeight }
       : { x: width - 330, y: 9, width: 320, height: 68 });
   };
@@ -191,6 +195,7 @@ app.whenReady().then(() => {
   });
   function refreshNotice() {
     if (window.isDestroyed()) return;
+    if (!carriedVideo || recordingBusy || media.recording || askingToClose) recordMenuOpen = false;
     const message = { notice: captureNotice || current.notice || castNotice,
       failed: captureNotice ? captureError : current.notice ? current.failed : castError };
     notice.setVisible(covering || Boolean(message.notice));
@@ -199,7 +204,7 @@ app.whenReady().then(() => {
     controls.send('linkdesk-cast-state', {
       videoLive: carriedVideo && !askingToClose, shooting, recording: Boolean(media.recording),
       stopping: recordingBusy || askingToClose, originalAllowed,
-      retry: covering && !attemptInProgress && !media.recording && !askingToClose
+      retry: covering && !attemptInProgress && !recordingBusy && !media.recording && !askingToClose
     });
     fit();
   }
@@ -324,7 +329,13 @@ app.whenReady().then(() => {
   receiveState = refreshNotice;
   ipcMain.on('linkdesk-cast-action', (event, value) => {
     if (event.sender !== controls || event.senderFrame?.url !== controlsURL || askingToClose || quitting) return;
-    if (value === 'retry' && covering && !attemptInProgress && !media.recording) connect();
+    if (value === 'record-menu:open' || value === 'record-menu:close') {
+      recordMenuOpen = value === 'record-menu:open' && carriedVideo && !recordingBusy && !media.recording;
+      fit();
+      if (value === 'record-menu:open' && !recordMenuOpen) refreshNotice();
+      return;
+    }
+    if (value === 'retry' && covering && !attemptInProgress && !recordingBusy && !media.recording) connect();
     if (value === 'shoot' && !screenshotWork) {
       screenshotWork = shoot().finally(() => { screenshotWork = undefined; });
     }

@@ -1,4 +1,6 @@
 """Access shared headset storage through one bound ADB transport."""
+import json
+import subprocess
 import os
 from pathlib import Path
 import shlex
@@ -46,15 +48,17 @@ item=./${path##*/}
 case "$action" in
     list|tree)
         [ -r . ] || fail directory
-        if [ "$(toybox find . -maxdepth 0 -printf supported 2>/dev/null)" = supported ]; then
+        stamp=$(toybox find . -maxdepth 0 -printf '%T@' 2>/dev/null) || stamp=
+        case "$stamp" in ''|*[!0-9.]*) stamp= ;; esac
+        if [ -n "$stamp" ]; then
             toybox find . -mindepth 1 -maxdepth 1 \
-                \( -type d -printf 'd\000%f\0000\000' -o -type f -printf 'f\0%f\0%s\0' \) || fail directory
+                \( -type d -printf 'd\000%f\0000\000' -o -type f -printf 'f\0%f\0%s:%T@\0' \) || fail directory
             exit 0
         fi
         # On older headsets stat has no find -printf equivalent. Keep names
         # in positional arguments (they can contain newlines), read only sizes.
         list_batch() {
-            if sizes=$(stat -c %s "$@" 2>/dev/null); then
+            if sizes=$(stat -c %s:%Y "$@" 2>/dev/null); then
                 for file do
                     IFS= read -r size || fail directory
                     printf 'f\0%s\0%s\0' "${file#./}" "$size"
@@ -64,7 +68,7 @@ SIZES
             else
                 # A disappearing file must not shift sizes onto other names.
                 for file do
-                    size=$(stat -c %s "$file" 2>/dev/null) || continue
+                    size=$(stat -c %s:%Y "$file" 2>/dev/null) || continue
                     printf 'f\0%s\0%s\0' "${file#./}" "$size"
                 done
             fi
@@ -128,6 +132,14 @@ SIZES
         [ -d "$item" ] || fail directory
         tar -cf - "$item" || fail download
         ;;
+    remove-file|remove-folder)
+        [ ! -L "$item" ] || fail link
+        if [ "$action" = remove-folder ]; then
+            [ -d "$item" ] && rm -r "$item" 2>/dev/null || fail delete
+        else
+            [ -f "$item" ] && rm "$item" 2>/dev/null || fail delete
+        fi
+        ;;
     download|delete)
         [ ! -L "$item" ] || fail link
         if [ "$action" = download ]; then
@@ -160,9 +172,12 @@ def list_items(output):
         raise RuntimeError("读取文件列表失败，请刷新后重试。")
     items = []
     for kind, name, size in zip(fields[0:-1:3], fields[1::3], fields[2::3]):
+        size, _, mtime = size.partition(":")
         if kind not in ("d", "f") or not name or not size.isascii() or not size.isdecimal():
             raise RuntimeError("读取文件列表失败，请刷新后重试。")
         items.append(dict(name=name, dir=kind == "d", size=int(size)))
+        if mtime and mtime.isascii() and mtime.replace(".", "", 1).isdecimal():
+            items[-1]["mtime"] = mtime
     return sorted(items, key=lambda item: (not item["dir"], item["name"].casefold(), item["name"]))
 
 
@@ -207,8 +222,60 @@ def upload_tree(adb, root, local, storage):
         raise RuntimeError(f"上传中断，已传内容保留在 {root}。{exc}") from exc
 
 
+def _batch(adb, action, selection, local, storage):
+    invalid = "选择列表已失效，请重新选择。"
+    try:
+        rows = json.loads(selection)
+    except ValueError as exc:
+        raise RuntimeError(invalid) from exc
+    if not isinstance(rows, list) or not rows:
+        raise RuntimeError(invalid)
+    parents, paths = set(), set()
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("dir"), bool):
+            raise RuntimeError(invalid)
+        path = row.get("path")
+        if not isinstance(path, str) or not path or path in paths:
+            raise RuntimeError(invalid)
+        validate_path(path)
+        parents.add(path.rpartition("/")[0])
+        paths.add(path)
+    if len(parents) != 1:
+        raise RuntimeError(invalid)
+    download = action == "batch-download"
+    if download and (not local or not Path(local).is_dir()):
+        raise RuntimeError("请选择本地保存目录。")
+    succeeded = 0
+    for row in rows:
+        path, folder = row["path"], row["dir"]
+        if download:
+            name = path.rsplit("/", 1)[-1] + (".zip" if folder else "")
+            if os.name == "nt" and (any(c in name for c in '\\/:*?"<>|') or
+                                    name.endswith((" ", ".")) or Path(name).is_reserved()):
+                continue
+            output = Path(local) / name
+            verb = "archive" if folder else "download"
+        else:
+            output = ""
+            verb = "remove-folder" if folder else "remove-file"
+        try:
+            _run(adb, verb, path, output, storage)
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            continue
+        succeeded += 1
+    return {"succeeded": succeeded, "failed": len(rows) - succeeded}
+
+
 def run(adb, action, path, local="", storage="/sdcard"):
-    if action not in ("list", "tree", "upload", "download", "delete", "mkdir", "move", "copy", "archive"):
+    if action in ("batch-download", "batch-delete"):
+        return _batch(adb, action, path, local, storage)
+    if action in ("remove-folder", "remove-file"):
+        raise RuntimeError("无法识别文件操作。")
+    return _run(adb, action, path, local, storage)
+
+
+def _run(adb, action, path, local, storage):
+    if action not in ("list", "tree", "upload", "download", "delete", "mkdir", "move", "copy", "archive", "remove-file", "remove-folder"):
         raise RuntimeError("无法识别文件操作。")
     validate_path(path)
     if "\0" in storage or not storage.startswith("/") or any(part in ("", ".", "..") for part in storage.split("/")[1:]):
@@ -237,6 +304,7 @@ def run(adb, action, path, local="", storage="/sdcard"):
         if action == "tree":
             for item in items:
                 del item["size"]
+                item.pop("mtime", None)
         return {"items": items}
     if action == "upload":
         try:
@@ -284,5 +352,5 @@ def run(adb, action, path, local="", storage="/sdcard"):
         except (OSError, ValueError) as exc:
             raise RuntimeError("无法保存到本地，请检查存储空间和目录权限。") from exc
     else:
-        execute(timeout=3600 if action == "copy" else 30)
+        execute(timeout=3600 if action in ("copy", "remove-folder") else 30)
     return {}

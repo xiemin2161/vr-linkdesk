@@ -521,18 +521,21 @@ def thumbs(token, path, *names):
     payload = base64.b64encode(json.dumps([path, *names], ensure_ascii=False).encode()).decode()
     try:
         adb("push", str(helper), remote)
-        adb("shell", "chmod", "444", remote, verify=True)
-        data = adb("shell", "CLASSPATH=" + remote, "app_process", "/system/bin",
-                   "AppCatalog", "--thumbs", payload, verify=True, timeout=35)
+        # Keep upload and execution separately verified. Fold chmod and cleanup
+        # into the same shell session as the decoder, including its exit status.
+        command = (f"chmod 444 {remote} && CLASSPATH={remote} app_process /system/bin "
+                   f"AppCatalog --thumbs {payload}; rc=$?; rm -f {remote} || exit 1; exit $rc")
+        data = adb("shell", command, verify=True, timeout=35)
         for line in data.splitlines():
             index, sep, image = line.partition(":")
             if sep and index.isascii() and index.isdecimal() and len(index) <= 2 and int(index) < len(names):
                 images[names[int(index)]] = image
-    finally:
+    except Exception:
         try:
             adb("shell", "rm", "-f", remote)
         except (OSError, RuntimeError, subprocess.SubprocessError):
             cleanup.receipt(w.folder, token, remote)
+        raise
     return {"images":images}
 
 
@@ -723,7 +726,11 @@ def files(token, action, path, local="", storage="internal"):
         adb = bind(token)[2]
         selected = _storage_for(adb, storage)
     with events.phase("处理文件", "FILE_APPLY", "正在处理头显文件。", "请检查文件、连接和可用空间。"):
-        return device_files.run(adb, action, path, local, selected["root"])
+        result = device_files.run(adb, action, path, local, selected["root"])
+        if result.get("failed") and (task := events.current()):
+            task.finish("failed", "FILE_BATCH_INCOMPLETE",
+                        f"已完成 {result['succeeded']} 项，失败 {result['failed']} 项。")
+        return result
 
 
 def clipboard_read(token):
@@ -1189,7 +1196,7 @@ def main(op, *args):
                     "clear-recordings":clear_recordings,"directories":directories}
         task = DESK_TASKS.get(op)
         if op == "files" and len(args) > 1 and args[1] not in ("list", "tree"):
-            task = ("文件管理", "操作头显文件")
+            task = ("文件管理", {"batch-delete":"批量删除", "batch-download":"批量下载"}.get(args[1], "操作头显文件"))
         elif op == "clean" and len(args) > 1 and args[1] not in ("state", "auto"):
             task = ("空间管理", "管理头显空间")
         result = events.execute(*task, handlers[op], *args) if task else handlers[op](*args)

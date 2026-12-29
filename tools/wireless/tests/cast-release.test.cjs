@@ -4,6 +4,65 @@ const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { runInNewContext } = require('node:vm');
 
+test('recording toolbar closes the quality menu and rejects repeat clicks until recording settles', () => {
+  function element({ hidden = false, disabled = false, value = '' } = {}) {
+    const listeners = {};
+    return {
+      hidden, disabled, value,
+      addEventListener: (name, listener) => { listeners[name] = listener; },
+      setAttribute(name, val) { this[name] = val; },
+      closest: function () { return this; },
+      click(target = this) { if (!this.disabled) listeners.click?.({ target }); }
+    };
+  }
+  const quality = element({ disabled: true });
+  const original = element({ value: 'original', hidden: true });
+  const options = element({ hidden: true });
+  options.querySelector = () => original;
+  const record = element({ hidden: true, disabled: true });
+  const ids = { 'record-quality': quality, 'record-options': options, record,
+    shoot: element(), retry: element(), close: element() };
+  const actions = [];
+  let observe;
+  runInNewContext(readFileSync(join(__dirname, '../pico-cast/toolbar.js'), 'utf8'), {
+    document: { getElementById: id => ids[id], addEventListener() {} },
+    window: { addEventListener() {}, linkDeskCast: {
+      action: value => actions.push(value), observe: listener => { observe = listener; }
+    } }
+  });
+  observe({ videoLive: true });
+  quality.click();
+  assert.equal(options.hidden, false);
+  assert.equal(quality['aria-expanded'], 'true');
+  options.click(original);
+  assert.deepEqual(actions, ['record-menu:open']);
+  const fourK = element({ value: '4k' });
+  options.click(fourK);
+  observe({ videoLive: true }); // A state update queued before the main process receives the request.
+  quality.click();
+  options.click(fourK);
+  assert.equal(options.hidden, true);
+  assert.equal(quality.disabled, true);
+  assert.equal(record.disabled, true);
+  assert.deepEqual(actions, ['record-menu:open', 'record-menu:close', 'record:4k']);
+  observe({ videoLive: true, stopping: true });
+  assert.equal(record.textContent, '录制准备中…');
+  observe({ videoLive: true, recording: true });
+  assert.equal(record.disabled, false);
+  assert.equal(record.textContent, '停止录制');
+  record.click();
+  observe({ videoLive: true, recording: true });
+  record.click();
+  assert.equal(record.disabled, true);
+  assert.equal(actions.filter(action => action === 'record').length, 1);
+  observe({ videoLive: true, recording: true, stopping: true });
+  assert.equal(record.textContent, '保存中…');
+  observe({ videoLive: true, originalAllowed: true });
+  assert.equal(quality.disabled, false);
+  assert.equal(record.hidden, true);
+  assert.equal(original.hidden, false);
+});
+
 function page() {
   const clicks = [];
   const video = {
