@@ -454,11 +454,37 @@ class StartupTests(unittest.TestCase):
         self.assertTrue(entered)
         run, _ = window.submit.call_args.args
         window.file_context.return_value = ("headset", "其他目录", "external")
-        self.assertEqual(run(), (2, ""))
+        self.assertEqual(run(), 2)
         self.assertEqual([call.args for call in files.call_args_list], [
             ("headset", "upload", "当前目录/test.txt", "/local/test.txt", "internal"),
             ("headset", "upload", "当前目录/照片", "/local/照片", "internal"),
         ])
+
+    def test_upload_failure_reaches_task_runner_and_preserves_count(self):
+        methods = self.setup_methods(None)
+        window = Mock()
+        context = ("headset", "Android/obb", "internal")
+        window.file_context.return_value = context
+        for count in (0, 1):
+            import task_events as events
+            def write(*args):
+                with events.phase("处理文件", "FILE_APPLY", "正在写入。", "请重试。"):
+                    if args[2].endswith("/b") or not count:
+                        raise RuntimeError("写入失败")
+                    return {}
+            methods["desk"].files = write
+            with patch.object(Path, "is_dir", return_value=True):
+                methods["upload_files"](window, context, context[1], ["a", "b"])
+            run, done = window.submit.call_args.args
+            emitted = []
+            with patch.object(events, "_listener", emitted.append), self.assertRaises(RuntimeError) as failure:
+                events.execute(*window.submit.call_args.kwargs["log"], run)
+            self.assertEqual([r["code"] for r in emitted if r["terminal"]], ["TASK_FAILED"])
+            self.assertEqual(emitted[-2]["code"], "FILE_APPLY_FAILED")
+            message = f"已上传 {count}/2 项\n写入失败"
+            self.assertEqual(str(failure.exception), message)
+            done(None, message)
+            window.toast.assert_called_with(message, True)
 
     def test_file_copy_reuses_target_guard(self):
         methods = self.setup_methods(None)

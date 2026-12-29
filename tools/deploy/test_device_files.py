@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -30,6 +31,8 @@ class SharedStorageTests(unittest.TestCase):
         self.assertEqual((shell, no_tty, verify), ("shell", "-T", True))
         args = shlex.split(command)
         args[2] = args[2].replace("/sdcard", shlex.quote(str(self.device)))
+        if len(args) > 8 and args[8] == "/sdcard":
+            args[8] = str(self.device)
         if sys.platform == "darwin":
             args[2] = args[2].replace("stat -c %s:%Y", "stat -f %z:%m").replace("stat -c %s", "stat -f %z").replace("mv -nT", "mv -n")
         output = subprocess.run(args, env=dict(os.environ, COPYFILE_DISABLE="1"), stdin=source if source is not None else subprocess.DEVNULL,
@@ -213,9 +216,123 @@ class SharedStorageTests(unittest.TestCase):
 
     def test_interrupted_upload_removes_staging_file(self):
         command = shlex.join(("sh", "-c", device_files.SCRIPT, "linkdesk-files", "upload", "file", "5"))
-        with self.assertRaisesRegex(RuntimeError, "上传未完成"):
+        with self.assertRaisesRegex(RuntimeError, "上传未完成.*接收.*字节数"):
             self.adb("shell", "-T", command, verify=True, timeout=10)
         self.assertEqual(list(self.device.iterdir()), [])
+
+    def test_upload_identifies_staging_and_commit_failure(self):
+        source = self.local / "main.1.example.obb"
+        source.write_bytes(b"sample")
+        for function, expected in (
+                ("mktemp() { return 1; }", "创建临时文件"),
+                ("mv() { return 1; }", "写入目标文件")):
+            with self.subTest(function=function), source.open("rb") as stream:
+                script = function + "\n" + device_files.SCRIPT
+                command = shlex.join(("sh", "-c", script, "linkdesk-files", "upload", source.name, "6"))
+                with self.assertRaisesRegex(RuntimeError, expected):
+                    self.adb("shell", "-T", command, verify=True, timeout=10, source=stream)
+                self.assertEqual(list(self.device.iterdir()), [])
+
+    def test_folder_upload_reports_failed_child_without_overwriting(self):
+        source = self.local / "example.package"
+        source.mkdir()
+        (source / "main.1.example.package.obb").write_bytes(b"sample")
+        (self.device / "Android" / "obb").mkdir(parents=True)
+
+        def failing_adb(*args, **kwargs):
+            if kwargs.get("source") is not None:
+                # Simulate a shell transfer with an unexpectedly empty input stream.
+                kwargs["source"] = None
+            return self.adb(*args, **kwargs)
+
+        target = "Android/obb/example.package"
+        with self.assertRaisesRegex(RuntimeError, "上传中断.*main\\.1\\.example\\.package\\.obb.*字节数"):
+            device_files.run(failing_adb, "upload", target, source)
+        self.assertEqual(list((self.device / target).iterdir()), [])
+
+    def sync_adb(self, *args, **kwargs):
+        if args[:2] == ("push", "-Z"):
+            self.assertTrue(kwargs["verify"])
+            remote = self.device / args[3].removeprefix("/sdcard/")
+            self.assertTrue(remote.parent.name.startswith(".linkdesk-"))
+            self.assertEqual(remote.name, "payload")
+            shutil.copyfile(args[2], remote)
+            return ""
+        if kwargs.get("source") is not None:
+            # Windows adb shell -T reads inherited file stdin in text mode,
+            # treating 0x1A as EOF. Reproduce the demonstrated Windows failure.
+            with tempfile.TemporaryFile() as truncated:
+                truncated.write(kwargs["source"].read().split(b"\x1a", 1)[0])
+                truncated.seek(0)
+                return self.adb(*args, **dict(kwargs, source=truncated))
+        return self.adb(*args, **kwargs)
+
+    def test_windows_folder_upload_binary_obb_uses_sync(self):
+        target = "Android/obb/example.package"
+        (self.device / "Android" / "obb").mkdir(parents=True)
+        source = self.local / "example.package"
+        source.mkdir()
+        binary = bytes(range(256)) * 8192
+        obb = "main.1.example.package.obb"
+        (source / obb).write_bytes(binary)
+        with patch.object(device_files, "WINDOWS", False), self.assertRaisesRegex(RuntimeError, "字节数"):
+            device_files.run(self.sync_adb, "upload", target, source)
+        self.assertEqual(list((self.device / target).iterdir()), [])
+
+        target += "-retry"
+        with patch.object(device_files, "WINDOWS", True):
+            self.assertEqual(device_files.run(self.sync_adb, "upload", target, source), {})
+        self.assertEqual((self.device / target / obb).read_bytes(), binary)
+        self.assertEqual(list((self.device / target).iterdir()), [self.device / target / obb])
+
+    def test_windows_sync_staging_verifies_integrity_and_never_overwrites(self):
+        source = self.local / "main.1.example.package.obb"
+        source.write_bytes(b"expected")
+        destination = self.device / source.name
+
+        for failure, expected in (("short", "字节数"), ("corrupt", "内容校验失败"),
+                                  ("conflict", "同名"), ("transport", "同步传输失败"),
+                                  ("replace-source", "本地文件已变化")):
+            def failing_adb(*args, **kwargs):
+                if args[:2] == ("push", "-Z"):
+                    if failure == "transport":
+                        raise RuntimeError(str(source) + " network failed")
+                    result = self.sync_adb(*args, **kwargs)
+                    staged = self.device / args[3].removeprefix("/sdcard/")
+                    if failure == "short":
+                        staged.write_bytes(b"short")
+                    elif failure == "corrupt":
+                        staged.write_bytes(b"corrupt!")
+                    elif failure == "conflict":
+                        destination.write_bytes(b"original")
+                    elif failure == "replace-source":
+                        replacement = source.with_suffix(".new")
+                        replacement.write_bytes(b"changed!")
+                        replacement.replace(source)
+                    return result
+                return self.adb(*args, **kwargs)
+
+            with self.subTest(failure=failure), patch.object(device_files, "WINDOWS", True):
+                with self.assertRaisesRegex(RuntimeError, expected) as caught:
+                    device_files.run(failing_adb, "upload", source.name, source)
+                self.assertNotIn(str(source), str(caught.exception))
+                if failure == "conflict":
+                    self.assertEqual(destination.read_bytes(), b"original")
+                    destination.unlink()
+                self.assertEqual(list(self.device.iterdir()), [])
+
+    def test_windows_sync_does_not_enter_link_parent_or_existing_target(self):
+        source = self.local / "file"
+        source.write_bytes(b"content")
+        (self.device / "link").symlink_to(self.local, target_is_directory=True)
+        destination = self.device / "existing"
+        destination.write_bytes(b"original")
+        with patch.object(device_files, "WINDOWS", True):
+            for target, error in (("link/file", "符号链接"), ("existing", "同名")):
+                with self.subTest(target=target), self.assertRaisesRegex(RuntimeError, error):
+                    device_files.run(self.sync_adb, "upload", target, source)
+        self.assertEqual(destination.read_bytes(), b"original")
+        self.assertEqual(source.read_bytes(), b"content")
 
     def test_failed_download_does_not_create_destination(self):
         destination = self.local / "missing"

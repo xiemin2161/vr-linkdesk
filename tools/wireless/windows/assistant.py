@@ -7329,9 +7329,9 @@ class Assistant(wx.Frame):
                 try:
                     desk.files(token, "upload", remote, str(path), storage)
                 except RuntimeError as exc:
-                    return completed, str(exc)
+                    raise RuntimeError(f"已上传 {completed}/{len(files)} 项\n{exc}") from exc
                 completed += 1
-            return completed, ""
+            return completed
 
         def done(result, error):
             if context != self.file_context():
@@ -7345,9 +7345,7 @@ class Assistant(wx.Frame):
             if error:
                 self.toast(error, True)
                 return
-            completed, error = result
-            message = f"已上传 {completed} 项" if not error else f"已上传 {completed}/{len(files)} 项\n{error}"
-            self.toast(message, bool(error))
+            self.toast(f"已上传 {result} 项")
 
         self.toast(f"正在上传 {len(files)} 项…", info=True)
         self.submit(upload, done, log=("文件管理", "上传文件到头显"))

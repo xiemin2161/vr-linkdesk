@@ -1,4 +1,5 @@
 """Access shared headset storage through one bound ADB transport."""
+import hashlib
 import json
 import subprocess
 import os
@@ -8,8 +9,10 @@ import shutil
 import stat
 import tempfile
 import tarfile
+import uuid
 import zipfile
 
+WINDOWS = os.name == "nt"
 
 ERRORS = {
     "copy": "复制失败，请检查权限、空间或目标目录。",
@@ -21,6 +24,12 @@ ERRORS = {
     "delete": "删除失败，只能删除文件和空文件夹。",
     "mkdir": "无法新建文件夹，请检查存储空间和权限。",
     "upload": "上传未完成，请检查连接和头显剩余空间。",
+    "upload-stage": "上传未完成，无法在目标文件夹内创建临时文件，请检查目录写入权限和存储空间。",
+    "upload-write": "上传未完成，写入头显临时文件失败，请检查连接和存储空间。",
+    "upload-size": "上传未完成，头显接收的文件字节数与本地不一致，请检查连接后重试。",
+    "upload-stat": "上传未完成，无法核验头显临时文件大小，请检查存储权限。",
+    "upload-hash": "上传未完成，头显接收的文件内容校验失败，请重新选择文件后重试。",
+    "upload-commit": "上传未完成，无法写入目标文件，请检查目录写入权限。",
     "download": "下载未完成，请检查连接和文件权限。",
 }
 
@@ -118,14 +127,39 @@ SIZES
             mkdir "$item" 2>/dev/null || fail mkdir
             exit 0
         fi
-        staged=$(mktemp ./.linkdesk-XXXXXXXXXX 2>/dev/null) || fail upload
+        staged=$(mktemp ./.linkdesk-XXXXXXXXXX 2>/dev/null) || fail upload-stage
         trap 'rm -f "$staged"' EXIT
         trap 'exit 1' HUP INT TERM
-        cat > "$staged" || fail upload
-        size=$(stat -c %s "$staged" 2>/dev/null) || fail upload
-        [ "$size" = "$length" ] || fail upload
-        mv -nT "$staged" "$item" 2>/dev/null || fail upload
+        cat > "$staged" || fail upload-write
+        size=$(stat -c %s "$staged" 2>/dev/null) || fail upload-stat
+        [ "$size" = "$length" ] || fail upload-size
+        mv -nT "$staged" "$item" 2>/dev/null || fail upload-commit
         [ ! -e "$staged" ] || fail exists
+        ;;
+    upload-reserve|upload-commit|upload-abort)
+        staged=./$4
+        payload=$staged/payload
+        if [ "$action" = upload-reserve ]; then
+            if [ -e "$item" ] || [ -L "$item" ]; then fail exists; fi
+            mkdir "$staged" 2>/dev/null || fail upload-stage
+            exit 0
+        fi
+        if [ ! -e "$staged" ] && [ ! -L "$staged" ] && [ "$action" = upload-abort ]; then exit 0; fi
+        [ ! -L "$staged" ] && [ -d "$staged" ] || fail link
+        if [ "$action" = upload-abort ]; then
+            if [ -f "$payload" ] || [ -L "$payload" ]; then rm -f "$payload" || fail upload-write; fi
+            rmdir "$staged" 2>/dev/null || fail upload-write
+            exit 0
+        fi
+        [ ! -L "$payload" ] && [ -f "$payload" ] || fail upload-stat
+        size=$(stat -c %s "$payload" 2>/dev/null) || fail upload-stat
+        [ "$size" = "$length" ] || fail upload-size
+        digest=$(sha256sum "$payload" 2>/dev/null) || fail upload-stat
+        [ "${digest%% *}" = "$6" ] || fail upload-hash
+        if [ -e "$item" ] || [ -L "$item" ]; then fail exists; fi
+        mv -nT "$payload" "$item" 2>/dev/null || fail upload-commit
+        [ ! -e "$payload" ] || fail exists
+        rmdir "$staged" 2>/dev/null || :
         ;;
     archive)
         [ ! -L "$item" ] || fail link
@@ -219,7 +253,44 @@ def upload_tree(adb, root, local, storage):
             path = root + "/" + source.relative_to(local).as_posix()
             run(adb, "mkdir" if directory else "upload", path, str(source), storage)
     except RuntimeError as exc:
-        raise RuntimeError(f"上传中断，已传内容保留在 {root}。{exc}") from exc
+        raise RuntimeError(f"上传中断，未完成项目：{source.relative_to(local).as_posix()}。已传内容保留在 {root}。{exc}") from exc
+
+
+def upload_sync(adb, execute, storage, path, local, source, opened):
+    # Windows ADB shell treats binary 0x1A as EOF with redirected file handles.
+    # Sync reads the file directly, and the opened source supplies its expected hash.
+    digest = hashlib.sha256()
+    for block in iter(lambda: source.read(1024 * 1024), b""):
+        digest.update(block)
+
+    def check_source():
+        current = os.stat(local, follow_symlinks=False)
+        if (not os.path.samestat(opened, current) or current.st_size != opened.st_size
+                or current.st_mtime_ns != opened.st_mtime_ns):
+            raise RuntimeError("本地文件已变化，请重新选择。")
+
+    check_source()
+    staged = ".linkdesk-" + uuid.uuid4().hex
+    parent = path.rpartition("/")[0]
+    remote = "/".join(part for part in (storage, parent, staged, "payload") if part)
+    execute(operation="upload-reserve", argument=staged, timeout=30)
+    try:
+        try:
+            adb("push", "-Z", str(local), remote, verify=True, timeout=7200)
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            # The ADB error may include the user's full local filename.
+            if str(exc) in ("已取消安装。", "头显已切换，操作已停止。", "头显已撤销本机配对，请通过 USB 重新配对。",
+                            "重连后头显已变化，操作已停止。", "设备未授权写入该目录。", "头显空间不足。"):
+                raise RuntimeError(str(exc)) from None
+            raise RuntimeError("上传未完成，文件同步传输失败，请检查连接、目录权限和存储空间。") from None
+        check_source()
+        execute(operation="upload-commit", argument=staged, length=opened.st_size,
+                digest=digest.hexdigest(), timeout=7200)
+    finally:
+        try:
+            execute(operation="upload-abort", argument=staged, timeout=30)
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            pass
 
 
 def _batch(adb, action, selection, local, storage):
@@ -291,11 +362,13 @@ def _run(adb, action, path, local, storage):
     if action in ("upload", "download", "archive") and not local:
         raise RuntimeError("请选择本地文件路径。")
 
-    def execute(*, length=0, **streams):
-        arguments = ("sh", "-c", SCRIPT, "linkdesk-files", action, path, str(length),
-                     local if action in ("move", "copy") else "")
-        if storage != "/sdcard":
+    def execute(*, length=0, operation=action, argument=None, digest=None, **streams):
+        arguments = ("sh", "-c", SCRIPT, "linkdesk-files", operation, path, str(length),
+                     argument if argument is not None else local if action in ("move", "copy") else "")
+        if storage != "/sdcard" or digest is not None:
             arguments += (storage,)
+        if digest is not None:
+            arguments += (digest,)
         command = shlex.join(arguments)
         return adb("shell", "-T", command, verify=True, **streams)
 
@@ -318,7 +391,10 @@ def _run(adb, action, path, local, storage):
                 opened = os.fstat(source.fileno())
                 if not os.path.samestat(path_info, opened):
                     raise RuntimeError("本地文件已变化，请重新选择。")
-                execute(timeout=3600, length=opened.st_size, source=source)
+                if WINDOWS:
+                    upload_sync(adb, execute, storage, path, local, source, opened)
+                else:
+                    execute(timeout=3600, length=opened.st_size, source=source)
         except (OSError, ValueError) as exc:
             raise RuntimeError("无法读取本地文件，请检查文件和权限。") from exc
     elif action in ("download", "archive"):
