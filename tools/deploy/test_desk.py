@@ -12,6 +12,24 @@ import packages
 import wireless as w
 
 
+class CastPreparationTests(unittest.TestCase):
+    def test_prepare_requires_matching_pico_wlan_and_active_request(self):
+        addr = "192.168.2.5"
+        for key, vendor, ip, cancelled in [
+                ("other", "pico", addr, False), ("target", "quest", addr, False),
+                ("target", "pico", "192.168.2.6", False), ("target", "pico", addr, True),
+                ("target", "pico", addr, False)]:
+            adb = Mock(side_effect=["2: wlan0 inet " + addr + "/24", "Status: ok"])
+            with patch.object(desk, "bind", return_value=(key, vendor, adb)):
+                result = desk.prepare_cast("target", ip, cancelled=lambda: cancelled)
+            allowed = key == "target" and vendor == "pico" and ip == addr and not cancelled
+            self.assertEqual(result["opened"], allowed)
+            self.assertEqual(adb.call_count == 2, allowed)
+            if allowed:
+                adb.assert_called_with("shell", "am", "start", "-W", "-a", "android.intent.action.MAIN",
+                                       "-n", "com.pvr.picocast/.view.CastMainActivity", verify=True, timeout=8)
+
+
 class LocalProtectionTests(unittest.TestCase):
     def test_windows_rules_are_local_and_scoped_to_device(self):
         import tempfile

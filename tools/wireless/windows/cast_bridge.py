@@ -28,24 +28,39 @@ def cast_url(value):
     return None
 
 
-def cast_addresses(status, direct):
-    """Use the same current target and paired peer as the Mac receiver."""
+def cast_target(status, direct):
+    """Keep an open receiver bound to the currently selected headset."""
     target = status.get("token") or status.get("autoToken")
+    if not target and direct.get("paired") and not direct.get("awaitingConfirmation"):
+        target = direct.get("headsetToken")
+    return target or None
+
+
+def cast_addresses(status, direct, target=None, *, status_fresh=True, direct_fresh=True):
+    """Resolve only recent, verified routes for the selected headset."""
+    current = cast_target(status, direct)
     primary = fallback = None
-    if status.get("wifiPairingRevoked") or status.get("vendor") not in (None, "", "pico"):
+    if (not current or (target and current != target) or status.get("wifiPairingRevoked")
+            or status.get("vendor") not in (None, "", "pico")):
         return None, None
-    if status.get("vendor") == "pico" and (status.get("live") or status.get("online")):
+    adb_target = status.get("token") or status.get("autoToken")
+    usb = bool(status.get("usb") and status.get("live") and
+               (not status.get("autoToken") or status["autoToken"] == current))
+    wifi = bool(status.get("online") and status.get("enrolled") and status.get("pairingVerified")
+                and not status.get("wifiVerificationPending"))
+    if (status_fresh and adb_target == current and status.get("vendor") == "pico"
+            and (usb or wifi)):
         primary = cast_url((status.get("endpoint") or "").partition(":")[0])
-    if (direct.get("online") and direct.get("paired") and not direct.get("awaitingConfirmation")
-            and direct.get("headsetToken") and (not target or direct["headsetToken"] == target)
-            and (not primary or target)):
+    if (direct_fresh and direct.get("online") and direct.get("paired")
+            and not direct.get("awaitingConfirmation") and direct.get("headsetToken") == current):
         fallback = cast_url(direct.get("headsetAddress"))
     return primary or fallback, fallback if primary and primary != fallback else None
 
 
 class Receiver:
     def __init__(self, address, folder, notify, fallback=None):
-        if not address or cast_url(address) != address or (fallback and cast_url(fallback) != fallback):
+        if ((address != "auto" and cast_url(address) != address) or not address
+                or (fallback and (address == "auto" or cast_url(fallback) != fallback))):
             raise ValueError("投屏地址无效")
         base = Path(__file__).resolve().parent / "PicoCast"
         profile = Path(os.environ["LOCALAPPDATA"]) / "VR LinkDesk" / "PicoCast"

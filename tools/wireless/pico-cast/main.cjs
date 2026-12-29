@@ -80,7 +80,19 @@ function castAddress(value) {
   }
   return address;
 }
-const routes = [castAddress(target)];
+let routes = target === 'auto' ? [] : [castAddress(target)];
+let routeReply;
+function resolveRoutes() {
+  return new Promise(resolve => {
+    const timer = setTimeout(() => routeReply?.([]), 3000);
+    routeReply = next => {
+      clearTimeout(timer);
+      routeReply = undefined;
+      resolve(next);
+    };
+    send('cast-resolve');
+  });
+}
 if (fallback && fallback !== target) routes.push(castAddress(fallback));
 let address = routes[0];
 app.setPath('userData', profile);
@@ -97,6 +109,15 @@ input.on('line', line => {
     message = JSON.parse(line);
   } catch {
     console.error('LinkDeskCastBridge invalid message');
+    return;
+  }
+  if (typeof message?.command === 'string' && message.command.startsWith('route:')) {
+    if (routeReply) {
+      const value = message.command.slice(6);
+      try {
+        routeReply(value === 'none' ? [] : value.split('|').slice(0, 2).map(castAddress));
+      } catch { routeReply([]); }
+    }
     return;
   }
   if (message.command === 'close') quit();
@@ -122,7 +143,7 @@ app.whenReady().then(() => {
   // The validated private headset address is only reachable on the local network.
   const directRoute = castSession.setProxy({ mode: 'direct' }).then(() => true, () => false);
   const view = new WebContentsView({ webPreferences: {
-    ...preferences, session: castSession, autoplayPolicy: 'no-user-gesture-required'
+    ...preferences, session: castSession, backgroundThrottling: false, autoplayPolicy: 'no-user-gesture-required'
   } });
   const toolbar = new WebContentsView({ webPreferences: {
     ...preferences, partition: 'linkdesk-cast-controls', preload: join(__dirname, 'toolbar-preload.cjs')
@@ -150,7 +171,7 @@ app.whenReady().then(() => {
     contents.on('will-attach-webview', event => event.preventDefault());
   }
   const check = details => {
-    if (URL.parse(details.url)?.origin !== address.origin) details.preventDefault();
+    if (!address || URL.parse(details.url)?.origin !== address.origin) details.preventDefault();
   };
   browser.on('will-frame-navigate', check);
   browser.on('will-redirect', check);
@@ -349,6 +370,8 @@ app.whenReady().then(() => {
   let lastStats = 0;
   let lastFrame = 0;
   let lastCount = 0;
+  let lastTime = -1;
+  window.on('restore', () => { lastFrame = Date.now(); });
   let opened = 0;
   let pageReady = false;
   const webCastHint = '如果画面打不开，请在头显端开启「投屏至网页」。';
@@ -405,13 +428,20 @@ app.whenReady().then(() => {
     refreshNotice();
   }
 
+  let lastRecovery = -Infinity;
   async function interrupt(message, reason = 'ERR_CAST_PAGE_FAILED') {
     if (askingToClose || quitting || window.isDestroyed() || (!carriedVideo && !attemptInProgress)) return;
+    const recover = carriedVideo && reason === 'ERR_CAST_STALLED' && Date.now() - lastRecovery > 60000;
+    const previous = opened;
     send(carriedVideo ? 'cast-interrupted' : 'cast-network:' + reason);
     carriedVideo = false;
-    failure(message);
+    failure(recover ? webCastHint + '正在恢复连接…' : message);
     await recordingWork?.catch(() => {});
     await stopRecording();
+    if (recover && !askingToClose && !quitting && !window.isDestroyed() && opened === previous) {
+      lastRecovery = Date.now();
+      void connect();
+    }
   }
 
   async function connect() {
@@ -419,7 +449,6 @@ app.whenReady().then(() => {
     pressed = false;
     carriedVideo = false;
     originalAllowed = false;
-    sessionPlayed = false;
     lastCount = 0;
     attemptInProgress = true;
     castError = false;
@@ -442,8 +471,34 @@ app.whenReady().then(() => {
       return;
     }
     let route = 0;
-    let refused = false;
+    let notified = false;
+    const requestedHosts = new Set();
+    let refreshRoutes = !routes.length || (windows && browser.getURL() !== '');
+    const waitNotice = () => {
+      if (!notified) send('cast-waiting');
+      notified = true;
+      castNotice = requestedHosts.size && Date.now() - opened < 9000 ? '正在尝试开启头显投屏…' : webCastHint + '正在自动重连…';
+      refreshNotice();
+    };
     while (active()) {
+      if (refreshRoutes) {
+        waitNotice();
+        routes = await resolveRoutes();
+        if (!active()) return;
+        if (!routes.length) {
+          if (Date.now() - opened >= 120000) {
+            failure('未获取到头显地址，请连接头显并开启「投屏至网页」，然后重试。');
+            send('cast-network:ERR_CAST_ADDRESS_UNAVAILABLE');
+            return;
+          }
+          castNotice = '正在获取头显地址，请连接头显并开启「投屏至网页」。';
+          refreshNotice();
+          await new Promise(resolve => setTimeout(resolve, 3000));
+          continue;
+        }
+        refreshRoutes = false;
+        route = 0;
+      }
       address = routes[route];
       let deadline;
       let timedOut = false;
@@ -455,6 +510,7 @@ app.whenReady().then(() => {
             browser.stop();
           }
         }, routes.length > 1 ? 3500 : 6500);
+        sessionPlayed = false;
         await browser.loadURL(address.href);
         if (active()) {
           pageReady = true;
@@ -470,24 +526,24 @@ app.whenReady().then(() => {
         const temporary = ['ERR_CONNECTION_REFUSED', 'ERR_CONNECTION_RESET', 'ERR_CONNECTION_CLOSED',
           'ERR_CONNECTION_TIMED_OUT', 'ERR_ADDRESS_UNREACHABLE', 'ERR_NETWORK_CHANGED',
           'ERR_TIMED_OUT', 'ERR_EMPTY_RESPONSE', 'ERR_INTERNET_DISCONNECTED'].includes(code);
-        if (!refused && code === 'ERR_CONNECTION_REFUSED') {
-          refused = true;
-          send('cast-waiting');
-        }
-        if (!temporary || Date.now() - opened >= (refused ? 120000 : 15000)) {
+        if (!temporary || Date.now() - opened >= 120000) {
           const detail = code === 'ERR_CONNECTION_REFUSED' ? webCastHint + '开启后请重试。' :
-            code.includes('TIMED_OUT') ? '连接头显超时，请检查局域网隔离和防火墙。' :
+            code.includes('TIMED_OUT') ? '连接超时，请开启「投屏至网页」并检查局域网隔离和防火墙。' :
             code === 'ERR_ADDRESS_UNREACHABLE' ? '无法访问头显地址，请检查电脑与头显是否在同一局域网。' :
             '网页投屏连接失败，请检查电脑网络设置。';
           failure(detail + '（' + code + '）');
           send('cast-network:' + code);
           return;
         }
+        // Only a failed local connection may request startup, never a declined cast.
+        if (!requestedHosts.has(address.hostname) && ['ERR_CONNECTION_REFUSED', 'ERR_CONNECTION_TIMED_OUT', 'ERR_TIMED_OUT'].includes(code)) {
+          requestedHosts.add(address.hostname);
+          send('cast-prepare:' + address.hostname);
+        }
         route = (route + 1) % routes.length;
-        castNotice = refused ? webCastHint + '正在自动重连…' :
-          route ? '正在通过同一头显的助手地址连接…' : '正在重新连接头显网页投屏…';
-        refreshNotice();
-        await new Promise(resolve => setTimeout(resolve, route ? 100 : refused ? 2000 : 800));
+        refreshRoutes = windows && route === 0;
+        waitNotice();
+        await new Promise(resolve => setTimeout(resolve, route ? 100 : 3000));
       } finally {
         clearTimeout(deadline);
       }
@@ -549,9 +605,10 @@ app.whenReady().then(() => {
         }
         if (pressed) sessionPlayed = true;
         const frameCount = observation.video[3];
-        if (frameCount !== lastCount || covering) {
+        if (frameCount !== lastCount || (frameCount === 0 && observation.video[2] !== lastTime) || covering) {
           lastFrame = Date.now();
           lastCount = frameCount;
+          lastTime = observation.video[2];
         }
         if (covering) {
           videoStyle = await browser.insertCSS(
@@ -568,8 +625,8 @@ app.whenReady().then(() => {
           castError = false;
           refreshNotice();
         }
-        if (Date.now() - lastFrame > 5000) {
-          await interrupt('投屏画面已停止更新，请重试。');
+        if (Date.now() - lastFrame > 12000) {
+          await interrupt('投屏画面已停止更新，请重试。', 'ERR_CAST_STALLED');
           return;
         }
         if (Date.now() - lastStats >= 5000) {
@@ -584,8 +641,8 @@ app.whenReady().then(() => {
         refreshNotice();
       } else if (attemptInProgress && Date.now() - opened > 45000) {
         await interrupt(waitingTimedOut, 'ERR_CAST_VIDEO_TIMEOUT');
-      } else if (carriedVideo && Date.now() - lastFrame > 5000) {
-        await interrupt('投屏画面已中断，请重试。');
+      } else if (carriedVideo && Date.now() - lastFrame > 12000) {
+        await interrupt('投屏画面已中断，请重试。', 'ERR_CAST_STALLED');
       }
     } catch {
       if (!window.isDestroyed() && attemptInProgress && Date.now() - opened > 45000) {

@@ -1160,6 +1160,22 @@ DESK_TASKS = {
 }
 
 
+def prepare_cast(token, ip, cancelled=lambda: False):
+    """Open PICO's casting activity only for the verified WLAN route. Never accept consent."""
+    if not token or cancelled():
+        return {"opened": False}
+    key, vendor, adb = bind(token, cancelled=cancelled)
+    if key != token or vendor != "pico" or cancelled():
+        return {"opened": False}
+    fields = adb("shell", "ip", "-4", "-o", "addr", "show", "wlan0", verify=True, timeout=5).split()
+    if not any(field == "inet" and value.partition("/")[0] == ip
+               for field, value in zip(fields, fields[1:])) or cancelled():
+        return {"opened": False}
+    result = adb("shell", "am", "start", "-W", "-a", "android.intent.action.MAIN",
+                 "-n", "com.pvr.picocast/.view.CastMainActivity", verify=True, timeout=8)
+    return {"opened": "Status: ok" in result}
+
+
 def main(op, *args):
     if op == "apps-stream":
         def emit(stage, entries):
@@ -1188,7 +1204,7 @@ def main(op, *args):
                                   stamp=pending.stamp)), flush=True)
             sys.exit(42)
     else:
-        handlers = {"test-awake":test_awake,"info":info,"apps":apps,"uninstall":uninstall,"diagnose":diagnose,"deep":deep,
+        handlers = {"cast-prepare":prepare_cast,"test-awake":test_awake,"info":info,"apps":apps,"uninstall":uninstall,"diagnose":diagnose,"deep":deep,
                     "files":files,"thumbs":thumbs,"clean":clean,"storage":storage_targets,"storages":storage_targets,
                     "clipboard-read":clipboard_read,"clipboard-write":clipboard_write,
                     "capture":capture,"recording":recording,"qr":qr,"qr-cleanup":qr_cleanup,

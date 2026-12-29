@@ -3842,6 +3842,8 @@ class Assistant(wx.Frame):
         self.exit_requested = False
         self.last_error = ""
         self.auto_status = {}
+        self.cast_status_checked_at = None
+        self.cast_direct_checked_at = None
         self.device_flow_operation = ""
         self.device_flow_view = {}
         self.quiet_status_failures = 0
@@ -5194,35 +5196,37 @@ class Assistant(wx.Frame):
         if token:
             self.transfer_clipboard(token, False)
 
+    def cast_route(self, target=None):
+        from cast_bridge import cast_addresses, cast_target
+        target = target or cast_target(self.auto_status, self.direct_state)
+        now = monotonic()
+        status_fresh = (self.cast_status_checked_at is not None and now - self.cast_status_checked_at <= 15)
+        direct_fresh = (self.cast_direct_checked_at is not None and now - self.cast_direct_checked_at <= 15)
+        address, fallback = cast_addresses(self.auto_status, self.direct_state, target,
+                                           status_fresh=status_fresh, direct_fresh=direct_fresh)
+        return target, address, fallback
+
     def open_live_capture(self, event):
-        from cast_bridge import Receiver, cast_addresses, cast_url
+        from cast_bridge import Receiver
         if self.live_capture:
             self.live_capture.command("raise")
             return
-        address, fallback = cast_addresses(self.auto_status, self.direct_state)
-        if not address:
-            with wx.TextEntryDialog(self, "输入头显显示的局域网投屏地址，例如 192.168.1.8:3342/cast",
-                                    "连接 PICO 实时画面") as dialog:
-                dialog.FindWindow(wx.ID_OK).SetLabel("连接")
-                dialog.FindWindow(wx.ID_CANCEL).SetLabel("取消")
-                if dialog.ShowModal() != wx.ID_OK:
-                    return
-                address = cast_url(dialog.GetValue())
-                if not address:
-                    self.toast("请检查头显投屏地址，端口应为 3342。", True)
-                    return
+        target, address, fallback = self.cast_route()
         task = events.Task("截图、录屏与投屏", "查看头显实时画面")
-        task.emit("连接画面", "running", "CAST_CONNECT", "正在连接 PICO 视频投屏。")
+        task.emit("连接画面", "running", "CAST_CONNECT", "正在连接 PICO 视频投屏。" if address else "正在查找当前头显的局域网投屏地址。")
         try:
-            receiver = Receiver(address, self.media_folder,
+            receiver = Receiver(address or "auto", self.media_folder,
                                 lambda source, action: wx.CallAfter(self.cast_event, source, action), fallback=fallback)
         except (OSError, ValueError, KeyError):
             task.finish("failed", "CAST_START_FAILED", "视频接收器启动失败。")
             self.toast("视频接收器启动失败，请检查安装文件和本机存储权限。", True)
             return
+        receiver.target = target
+        receiver.route_refresh_at = 0
         self.live_capture = receiver
         receiver.tasks["cast"] = task
-        self.toast("正在连接头显视频，请留意头显中的投屏确认提示。", info=True)
+        self.toast("正在连接头显视频，请留意头显中的投屏确认提示。" if address else
+                   "正在查找当前头显的局域网投屏地址，请检查头显网络连接。", info=True)
         wx.CallLater(30000, self.cast_start_timeout, receiver)
 
     def cast_start_timeout(self, receiver):
@@ -5237,6 +5241,50 @@ class Assistant(wx.Frame):
         tasks = receiver.tasks
         if action == "ready":
             receiver.ready = True
+        elif action.startswith("cast-prepare:"):
+            from cast_bridge import cast_target, cast_url
+            token = receiver.target
+            ip = action.partition(":")[2]
+            url = cast_url(ip)
+            if (not token or not url or url != f"http://{ip}:3342/cast"
+                    or cast_target(self.auto_status, self.direct_state) != token):
+                return
+            _, address, fallback = self.cast_route(token)
+            if url not in (address, fallback):
+                return
+            deadline = monotonic() + 15
+
+            def cancelled():
+                if (not self or self.live_capture is not receiver or receiver.target != token
+                        or getattr(receiver, "closing", False) or receiver.exiting
+                        or monotonic() >= deadline
+                        or cast_target(self.auto_status, self.direct_state) != token):
+                    return True
+                _, current, alternate = self.cast_route(token)
+                return url not in (current, alternate)
+
+            def prepare():
+                if cancelled():
+                    return
+                try:
+                    desk.prepare_cast(token, ip, cancelled=cancelled)
+                except Exception:
+                    pass
+
+            Thread(target=prepare, daemon=True).start()
+        elif action == "cast-resolve":
+            if getattr(receiver, "closing", False) or receiver.exiting:
+                return
+            target, address, fallback = self.cast_route(receiver.target)
+            receiver.target = target
+            route = "|".join(filter(None, (address, fallback))) if address else "none"
+            receiver.command("route:" + route)
+            now = monotonic()
+            if now >= receiver.route_refresh_at:
+                receiver.route_refresh_at = now + 6
+                if not (self.pending or self.active or self.direct_busy or self.setup_pair_token or self.reconnect_requested):
+                    self.start(quiet=True)
+                self.direct_request("status")
         elif action == "close":
             receiver.command("close")
         elif action == "cast-closing":
@@ -5246,17 +5294,22 @@ class Assistant(wx.Frame):
         elif action == "cast-waiting":
             if "cast" not in tasks:
                 tasks["cast"] = events.Task("截图、录屏与投屏", "实时画面连接")
-            tasks["cast"].emit("等待网页投屏", "running", "CAST_WAITING", "头显暂未接受网页连接，正在自动重连。",
+            tasks["cast"].emit("等待网页投屏", "running", "CAST_WAITING", "正在等待头显网页投屏连接，并自动重试。",
                                "如果画面打不开，请在头显端开启「投屏至网页」。")
         elif fullmatch(r"cast-network:ERR_[A-Z0-9_]{1,64}", action):
             code = action.partition(":")[2]
             task = tasks.pop("cast", None) or events.Task("截图、录屏与投屏", "实时画面连接")
             message, advice = {
+                "ERR_CAST_ADDRESS_UNAVAILABLE": ("暂未获得当前头显的局域网投屏地址。", "请连接当前头显并确认两端在同一局域网，然后重试。"),
                 "ERR_CONNECTION_REFUSED": ("头显拒绝网页连接，自动重连已超时。", "如果画面打不开，请在头显端开启「投屏至网页」。"),
+                "ERR_TIMED_OUT": ("等待头显网页投屏连接超时（ERR_TIMED_OUT）。", "请确认两端在同一局域网、防火墙允许连接，并在头显端开启「投屏至网页」。"),
+                "ERR_CONNECTION_TIMED_OUT": ("等待头显网页投屏连接超时（ERR_CONNECTION_TIMED_OUT）。", "请确认两端在同一局域网、防火墙允许连接，并在头显端开启「投屏至网页」。"),
                 "ERR_CAST_DECLINED": ("头显未接受投屏请求。", "请重试并留意头显中的确认提示。"),
                 "ERR_CAST_VIDEO_TIMEOUT": ("已打开投屏网页，但等待视频画面超时。", "请检查头显中的投屏确认提示。"),
             }.get(code, (f"网页投屏连接失败（{code}）。", "请检查头显网页投屏服务、局域网和防火墙。"))
             task.finish("failed", code, message, advice)
+            if code == "ERR_CAST_ADDRESS_UNAVAILABLE":
+                self.toast(message + advice, True)
         elif action == "cast-release-confirmed":
             task = events.Task("截图、录屏与投屏", "退出实时画面")
             task.finish(code="CAST_RELEASED", message="投屏网页已返回「建立投屏」页面。")
@@ -8813,6 +8866,7 @@ class Assistant(wx.Frame):
                 return
         if op == "status":
             old = self.direct_state
+            self.cast_direct_checked_at = monotonic() if result["ok"] else None
             if result["ok"]:
                 self.direct_state = result["data"]
                 if self.direct_state.get("online"):
@@ -9579,6 +9633,7 @@ class Assistant(wx.Frame):
         try:
             s, message, failed, info, targets = result.result()
         except Exception:
+            self.cast_status_checked_at = None
             if not self.direct_busy:
                 self.device_flow_operation = ""
             deferred_action = self.quiet_status_action
@@ -9606,8 +9661,10 @@ class Assistant(wx.Frame):
                     self.schedule_refresh()
             return
         if quiet_status and self.auto_status.get("wifiPairingRevoked") and s and s.get("online") and not self.direct_state.get("paired"):
+            self.cast_status_checked_at = None
             self.schedule_refresh()
             return
+        self.cast_status_checked_at = monotonic() if s is not None else None
         if quiet_status and s is None and self.auto_status:
             self.quiet_status_failures += 1
             if self.quiet_status_failures < 3:

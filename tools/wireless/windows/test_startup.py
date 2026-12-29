@@ -7,7 +7,7 @@ import os
 from pathlib import Path, PureWindowsPath
 from re import findall, fullmatch
 import sys
-from time import localtime, strftime
+from time import localtime, monotonic, strftime
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -170,7 +170,7 @@ class StartupTests(unittest.TestCase):
                                        "update_test_awake_switch", "toggle_test_awake", "request_test_awake",
                                        "finish_test_awake", "available_other_target",
                                        "show_file_shortcuts", "switch_storage", "upload_files", "move_file", "download_file",
-                                       "cast_event", "cast_start_timeout", "close", "footer_exit", "hide_to_background", "exit_application", "show_from_tray", "update_device_header",
+                                       "cast_event", "cast_start_timeout", "cast_route", "open_live_capture", "close", "footer_exit", "hide_to_background", "exit_application", "show_from_tray", "update_device_header",
                                        "change_wifi_connection", "cancel_pair_request", "finish_cancel_connect", "tray_action", "start", "defer_app_action", "set_apps_enabled", "direct_request", "direct_done", "forget_direct",
                                        "compute_device_flow", "render_device_flow", "choose_usb_headset", "update_headset_wireless_hint",
                                        "start_auto_reconnect", "confirm", "is_paired", "is_wireless_prepared",
@@ -185,9 +185,49 @@ class StartupTests(unittest.TestCase):
                  "APPS_PAGE": 1, "FILES_PAGE": 2, "SPACE_PAGE": 3, "SETTINGS_PAGE": 6, "INSTALL_TAB": 0,
                  "LINKDESK_FOLDER": "Android/media/com.picoforge.linkdesk.companion/VR LinkDesk",
                  "Path": Path, "PureWindowsPath": PureWindowsPath, "fullmatch": fullmatch,
-                 "localtime": localtime, "strftime": strftime, "time": lambda: 1000}
+                 "localtime": localtime, "monotonic": monotonic, "strftime": strftime, "time": lambda: 1000}
         exec(compile(tree, str(source), "exec"), scope)
         return scope
+
+    def test_cast_prepare_is_async_bound_to_current_route_and_cancellable(self):
+        scope = self.setup_methods(None)
+        clock = [100]
+        scope["monotonic"] = lambda: clock[0]
+        scope["Thread"] = Mock()
+        scope["desk"].prepare_cast = Mock()
+        receiver = SimpleNamespace(tasks={}, target="a", exiting=False)
+        window = SimpleNamespace(live_capture=receiver,
+                                 auto_status={"token": "a"}, direct_state={},
+                                 cast_route=Mock(return_value=("a", "http://192.168.1.9:3342/cast", None)))
+        emit = lambda value: scope["cast_event"](window, receiver, value)
+        for invalid in ("cast-prepare:192.168.1.10", "cast-prepare:127.0.0.1", "cast-prepare:192.168.1.9:3342"):
+            emit(invalid)
+        scope["Thread"].assert_not_called()
+        emit("cast-prepare:192.168.1.9")
+        scope["desk"].prepare_cast.assert_not_called()
+        thread = scope["Thread"].call_args.kwargs
+        self.assertTrue(thread["daemon"])
+        thread["target"]()
+        call = scope["desk"].prepare_cast.call_args
+        self.assertEqual(call.args, ("a", "192.168.1.9"))
+        cancelled = call.kwargs["cancelled"]
+        self.assertFalse(cancelled())
+        receiver.closing = True
+        self.assertTrue(cancelled())
+        receiver.closing = False
+        window.auto_status["token"] = "b"
+        self.assertTrue(cancelled())
+        scope["desk"].prepare_cast.reset_mock()
+        thread["target"]()
+        scope["desk"].prepare_cast.assert_not_called()
+        window.auto_status["token"] = "a"
+        clock[0] = 115
+        self.assertTrue(cancelled())
+        thread["target"]()
+        scope["desk"].prepare_cast.assert_not_called()
+        clock[0] = 100
+        window.live_capture = None
+        self.assertTrue(cancelled())
 
     def test_cast_release_outcomes_never_claim_an_unconfirmed_close(self):
         scope = self.setup_methods(None)
@@ -250,14 +290,62 @@ class StartupTests(unittest.TestCase):
     def test_cast_failure_distinguishes_network_permission_and_video(self):
         callback = self.setup_methods(None)["cast_event"]
         for code, phrase in (("ERR_CONNECTION_REFUSED", "拒绝网页连接"), ("ERR_CAST_DECLINED", "未接受投屏请求"),
-                             ("ERR_CAST_VIDEO_TIMEOUT", "等待视频画面超时"), ("ERR_TIMED_OUT", "ERR_TIMED_OUT")):
+                             ("ERR_CAST_VIDEO_TIMEOUT", "等待视频画面超时"), ("ERR_TIMED_OUT", "ERR_TIMED_OUT"),
+                             ("ERR_CONNECTION_TIMED_OUT", "ERR_CONNECTION_TIMED_OUT")):
             task = Mock()
             receiver = SimpleNamespace(tasks={"cast": task})
             callback(SimpleNamespace(live_capture=receiver), receiver, "cast-network:" + code)
             task.finish.assert_called_once()
             self.assertEqual(task.finish.call_args.args[:2], ("failed", code))
             self.assertIn(phrase, task.finish.call_args.args[2])
+            if code in ("ERR_TIMED_OUT", "ERR_CONNECTION_TIMED_OUT"):
+                self.assertIn("投屏至网页", task.finish.call_args.args[3])
             self.assertNotIn("cast", receiver.tasks)
+
+    def test_cast_opens_without_address_and_resolves_same_headset(self):
+        wx = SimpleNamespace(CallAfter=Mock(), CallLater=Mock())
+        scope = self.setup_methods(wx)
+        scope["monotonic"] = lambda: 100
+        frame = SimpleNamespace(auto_status={}, direct_state={}, cast_status_checked_at=None,
+                                cast_direct_checked_at=None, live_capture=None, media_folder=Path("media"),
+                                pending=None, active=None, direct_busy=False, setup_pair_token=None, reconnect_requested=None,
+                                cast_event=Mock(), cast_start_timeout=Mock(), toast=Mock(), start=Mock(), direct_request=Mock())
+        frame.cast_route = lambda target=None: scope["cast_route"](frame, target)
+        receiver = SimpleNamespace(tasks={}, target=None, exiting=False, command=Mock())
+        with patch("cast_bridge.Receiver", return_value=receiver) as spawn:
+            scope["open_live_capture"](frame, None)
+        self.assertEqual(spawn.call_args.args[0], "auto")
+        self.assertIs(frame.live_capture, receiver)
+        scope["cast_event"](frame, receiver, "cast-resolve")
+        receiver.command.assert_called_with("route:none")
+        frame.auto_status = dict(token="a", autoToken="a", usb=True, live=True, vendor="pico", endpoint="10.0.0.2:5555")
+        frame.cast_status_checked_at = 99
+        frame.direct_state = dict(online=True, paired=True, headsetToken="a", headsetAddress="10.0.0.3")
+        frame.cast_direct_checked_at = 99
+        scope["cast_event"](frame, receiver, "cast-resolve")
+        self.assertEqual(receiver.target, "a")
+        receiver.command.assert_called_with("route:http://10.0.0.2:3342/cast|http://10.0.0.3:3342/cast")
+        frame.auto_status["endpoint"] = "10.0.0.4:5555"
+        frame.direct_state = {}
+        scope["cast_event"](frame, receiver, "cast-resolve")
+        receiver.command.assert_called_with("route:http://10.0.0.4:3342/cast")
+        frame.cast_status_checked_at = 80
+        scope["cast_event"](frame, receiver, "cast-resolve")
+        receiver.command.assert_called_with("route:none")
+        frame.cast_status_checked_at = 99
+        frame.auto_status.update(token="b", autoToken="b")
+        scope["cast_event"](frame, receiver, "cast-resolve")
+        receiver.command.assert_called_with("route:none")
+        self.assertEqual(receiver.target, "a")
+        frame.start.assert_called_once_with(quiet=True)
+        frame.direct_request.assert_called_once_with("status")
+        scope["monotonic"] = lambda: 107
+        frame.pending = object()
+        scope["cast_event"](frame, receiver, "cast-resolve")
+        frame.start.assert_called_once_with(quiet=True)
+        self.assertEqual(frame.direct_request.call_count, 2)
+        scope["cast_event"](frame, receiver, "cast-network:ERR_CAST_ADDRESS_UNAVAILABLE")
+        self.assertIn("暂未获得当前头显", frame.toast.call_args.args[0])
 
     def test_task_history_displays_same_task_with_stage_and_stable_failure_code(self):
         render = self.setup_methods(None)["task_record_contents"]
@@ -1712,7 +1800,7 @@ class DesktopLayoutTests(unittest.TestCase):
         tree = ast.parse(source.read_text(encoding="utf-8"))
         cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == name)
         tree.body = [node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name in selected]
-        scope = {"wx": SimpleNamespace(NOT_FOUND=-1, DefaultPosition=(-1,-1)), "CONTENT_RIGHT":20}
+        scope = {"wx": SimpleNamespace(NOT_FOUND=-1, DefaultPosition=(-1,-1)), "CONTENT_RIGHT":20, "monotonic": monotonic}
         exec(compile(tree, str(source), "exec"), scope)
         return scope
 

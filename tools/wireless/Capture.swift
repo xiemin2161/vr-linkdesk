@@ -163,6 +163,16 @@ enum PicoCastAddress {
         let host = link.endpoint.split(separator: ":", maxSplits: 1).first.map(String.init) ?? ""
         return url(from: host)
     }
+
+    static func trustedToken(_ link: Link, _ peer: DirectSession.Status?) -> String? {
+        guard link.wifiPairingRevoked != true, link.vendor != "quest", peer?.awaitingConfirmation != true else { return nil }
+        let target = link.target ?? link.autoToken
+        if let token = link.companionCheckToken, !token.isEmpty,
+           peer?.headsetToken == nil || peer?.headsetToken == token { return token }
+        guard let token = peer?.verifiedHeadsetToken, peer?.online == true,
+              target == nil || target == token else { return nil }
+        return token
+    }
 }
 
 private final class PicoCastProcess {
@@ -236,12 +246,15 @@ private final class LiveCaptureWindow: NSObject, NSWindowDelegate, ObservableObj
     private var attempt: UUID?
     private var startupTimeout: DispatchWorkItem?
     private var updates: [AnyCancellable] = []
+    private var prepareUpdates: [AnyCancellable] = []
+    private var prepareProcesses: [Process] = []
+    private var prepareToken: String?
     private var model: Model?
     private var mediaSaved: (() -> Void)?
     private var castTask, closeTask, screenshotTask, recordingTask: NativeTaskRecord?
     private var closeUnconfirmed = false
 
-    func show(model: Model, address: URL?, fallback: URL?, mediaSaved: @escaping () -> Void) {
+    func show(model: Model, direct: DirectSession, address: URL?, fallback: URL?, mediaSaved: @escaping () -> Void) {
         if let cast {
             cast.send(["command": "raise"])
             return
@@ -252,6 +265,14 @@ private final class LiveCaptureWindow: NSObject, NSWindowDelegate, ObservableObj
         }
         self.model = model
         self.mediaSaved = mediaSaved
+        prepareToken = address == nil ? nil : PicoCastAddress.trustedToken(model.link, direct.status)
+        prepareUpdates = [model.$link.sink { [weak self, weak direct] link in
+            guard let self, let token = self.prepareToken else { return }
+            if PicoCastAddress.trustedToken(link, direct?.status) != token { self.prepareToken = nil }
+        }, direct.$status.sink { [weak self, weak model] status in
+            guard let self, let model, let token = self.prepareToken else { return }
+            if PicoCastAddress.trustedToken(model.link, status) != token { self.prepareToken = nil }
+        }]
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 840, height: 570),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
@@ -266,14 +287,15 @@ private final class LiveCaptureWindow: NSObject, NSWindowDelegate, ObservableObj
         window.center()
         window.makeKeyAndOrderFront(nil)
         if let address {
-            startCast(address, fallback: fallback)
+            startCast(address, fallback: fallback, automatic: true)
         } else {
             model.toast("请在头显开启「投屏至网页」，再输入投屏地址。", info: true)
         }
     }
 
-    func startCast(_ address: URL, fallback: URL? = nil) {
+    func startCast(_ address: URL, fallback: URL? = nil, automatic: Bool = false) {
         guard let model else { return }
+        if !automatic { prepareToken = nil }
         stop()
         lastCastAddress = address
         lastFallback = fallback
@@ -339,6 +361,22 @@ private final class LiveCaptureWindow: NSObject, NSWindowDelegate, ObservableObj
             let task = castTask ?? model?.beginRecordedTask("截图、录屏与投屏", "实时画面连接")
             if let task { model?.recordTaskStep(task,stage:"视频连接",state:"succeeded",code:"CAST_PLAYING",message:"已收到头显视频画面。",terminal:true) }
             castTask = nil
+        case let prepare where prepare.hasPrefix("cast-prepare:"):
+            let ip = String(prepare.dropFirst("cast-prepare:".count))
+            guard let token = prepareToken, let model, window != nil, closeTask == nil,
+                  cast?.isRunning == true, PicoCastAddress.url(from: ip)?.host == ip,
+                  ip == lastCastAddress?.host || ip == lastFallback?.host,
+                  PicoCastAddress.trustedToken(model.link, model.directSession?.status) == token else { return }
+            let pipe = Pipe()
+            // Launch in this window's event handler, then drain off the UI thread.
+            if let process = try? Model.process(["cast-prepare", token, ip], script:"desk.py", pipe:pipe),
+               (try? process.run()) != nil {
+                prepareProcesses.append(process)
+                DispatchQueue.global(qos:.utility).async {
+                    _ = pipe.fileHandleForReading.readDataToEndOfFile()
+                    process.waitUntilExit()
+                }
+            }
         case let failure where failure.range(of: "^cast-network:ERR_[A-Z0-9_]{1,64}$", options: .regularExpression) != nil:
             let code = String(failure.dropFirst("cast-network:".count))
             let task = castTask ?? model?.beginRecordedTask("截图、录屏与投屏", "实时画面连接")
@@ -369,6 +407,7 @@ private final class LiveCaptureWindow: NSObject, NSWindowDelegate, ObservableObj
             if let task { model?.recordTaskStep(task,stage:"视频连接",state:"failed",code:"CAST_INTERRUPTED",message:"头显视频播放已中断。",action:"请检查头显投屏状态后重试。",terminal:true) }
             castTask = nil
         case "cast-closing":
+            prepareToken = nil
             closeUnconfirmed = false
             closeTask = model?.beginRecordedTask("截图、录屏与投屏", "退出实时画面")
             if let task = closeTask { model?.recordTaskStep(task,stage:"结束投屏",state:"running",code:"CAST_RELEASING",message:"正在结束头显投屏并保存媒体。") }
@@ -433,6 +472,8 @@ private final class LiveCaptureWindow: NSObject, NSWindowDelegate, ObservableObj
     }
 
     func stop() {
+        for process in prepareProcesses where process.isRunning { process.terminate() }
+        prepareProcesses.removeAll()
         if let task = castTask { model?.recordTaskStep(task,stage:"视频连接",state:"cancelled",code:"CAST_CANCELLED",message:"已停止等待头显画面。",terminal:true); castTask = nil }
         attempt = nil
         opening = false
@@ -450,7 +491,7 @@ private final class LiveCaptureWindow: NSObject, NSWindowDelegate, ObservableObj
 
     func retry() {
         guard let address = lastCastAddress, retryAvailable, cast == nil else { return }
-        startCast(address, fallback: lastFallback)
+        startCast(address, fallback: lastFallback, automatic: true)
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -463,6 +504,8 @@ private final class LiveCaptureWindow: NSObject, NSWindowDelegate, ObservableObj
 
     func windowWillClose(_ notification: Notification) {
         stop()
+        prepareToken = nil
+        prepareUpdates.removeAll()
         window = nil
         model = nil
         lastCastAddress = nil
@@ -752,7 +795,7 @@ struct CaptureSection: View {
                         (primary == nil || target != nil)
                     let paired = eligible ? peer?.headsetAddress.flatMap(PicoCastAddress.url(from:)) : nil
                     let fallback = primary != nil && primary != paired ? paired : nil
-                    LiveCaptureWindow.shared.show(model:model, address:primary ?? paired,
+                    LiveCaptureWindow.shared.show(model:model, direct:direct, address:primary ?? paired,
                                                   fallback:fallback, mediaSaved:reload)
                 }
             }
