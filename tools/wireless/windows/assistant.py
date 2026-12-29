@@ -5365,7 +5365,7 @@ class Assistant(wx.Frame):
                 model = identity.get("model") or self.auto_status.get("model")
                 quest = self.auto_status.get("vendor") == "quest"
                 selectable = model in ("B3110", "PICO Space Pro") or quest
-                choices = (("4K", "4K（3840×2160）"), ("2K", "2K（2560×1440）")) if selectable else ((None, "系统默认"),)
+                choices = (("4K", "4K（3840×2160） 30 帧"), ("2K", "2K（2560×1440） 30 帧")) if selectable else ((None, "系统默认"),)
                 for quality, label in choices:
                     item = menu.Append(wx.ID_ANY, label)
                     menu.Bind(wx.EVT_MENU, lambda _, value=quality: self.start_headset_recording(token, value), item)

@@ -5513,6 +5513,7 @@ struct DeskDropdown: View {
             .popover(isPresented:$presented,attachmentAnchor:.rect(.bounds),arrowEdge:.bottom) {
                 let font = NSFont.systemFont(ofSize:13)
                 let contentWidth = choices.map { ($0.title as NSString).size(withAttributes:[.font:font]).width }.max() ?? 0
+                // 两侧内边距 28、行内间距 16、勾选图标 16，另留 20 给滚动条和字体取整。
                 ScrollView {
                     VStack(spacing:2) {
                         ForEach(Array(choices.enumerated()),id:\.offset) { _, choice in
@@ -5522,8 +5523,9 @@ struct DeskDropdown: View {
                             } label: {
                                 HStack(spacing:8) {
                                     Text(choice.title).font(.system(size:13)).lineLimit(1).truncationMode(.middle)
-                                    Spacer(minLength:8)
+                                    Spacer(minLength:0)
                                     Image(systemName:"checkmark").foregroundStyle(Color.accentColor)
+                                        .frame(width:16)
                                         .opacity(choice.selected ? 1 : 0).accessibilityHidden(true)
                                 }.foregroundStyle(Color.primary).padding(.horizontal,8).frame(height:30)
                                     .contentShape(Rectangle())
@@ -5531,7 +5533,7 @@ struct DeskDropdown: View {
                                 .accessibilityAddTraits(choice.selected ? .isSelected : [])
                         }
                     }.padding(6)
-                }.frame(width:min(380,max(150,ceil(contentWidth)+50)),height:min(320,CGFloat(choices.count)*32+10))
+                }.frame(width:min(380,max(150,ceil(contentWidth)+80)),height:min(320,CGFloat(choices.count)*32+10))
             }
     }
 }

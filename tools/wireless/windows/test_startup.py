@@ -2720,7 +2720,7 @@ class MediaPlaybackTests(unittest.TestCase):
                                 recording_done=Mock(), recording_stop_done=Mock())
         owner.start_headset_recording = self.methods["start_headset_recording"].__get__(owner)
         self.methods["toggle_headset_recording"](owner, None)
-        self.assertEqual([c.args[1] for c in menu.Append.call_args_list], ["4K（3840×2160）", "2K（2560×1440）"])
+        self.assertEqual([c.args[1] for c in menu.Append.call_args_list], ["4K（3840×2160） 30 帧", "2K（2560×1440） 30 帧"])
         owner.media_worker.submit.assert_not_called()
         choose_2k = menu.Bind.call_args_list[1].args[1]
         choose_2k(None)

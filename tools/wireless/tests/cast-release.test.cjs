@@ -211,3 +211,9 @@ test('recording stops before rendering a frame below the chosen quality', async 
   assert.equal(result.finished, true);
   assert.equal(result.resolutionChanged, true);
 });
+
+test('recording menu shows resolution and frame rate for both quality options', () => {
+  const html = readFileSync(join(__dirname, '../pico-cast/toolbar.html'), 'utf8');
+  assert.ok(html.includes('value="4k">4K（3840×2160） 30 帧</button>'));
+  assert.ok(html.includes('value="2k">2K（2560×1440） 30 帧</button>'));
+});

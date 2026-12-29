@@ -722,8 +722,8 @@ struct CaptureSection: View {
                         let modelName = model.link.deviceIdentity?["model"] ?? model.link.model
                         let qualities = ["B3110","PICO Space Pro"].contains(modelName) || model.link.vendor == "quest"
                         DeskDropdown(title:"一键录制",icon:"record.circle",choices:qualities ? [
-                            DeskDropdownChoice(title:"4K（3840×2160）") { record(quality:"4K") },
-                            DeskDropdownChoice(title:"2K（2560×1440）") { record(quality:"2K") }
+                            DeskDropdownChoice(title:"4K（3840×2160） 30 帧") { record(quality:"4K") },
+                            DeskDropdownChoice(title:"2K（2560×1440） 30 帧") { record(quality:"2K") }
                         ] : [DeskDropdownChoice(title:"系统默认") { record() }])
                         .help("每次最多录制 3 分钟，切换前请停止录屏、投屏和串流，可能短暂重启头显系统界面")
                     } else {
