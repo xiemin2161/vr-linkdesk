@@ -166,7 +166,7 @@ class StartupTests(unittest.TestCase):
                                        "recheck_assistant", "complete_assistant_action", "finish",
                                        "update_test_awake_switch", "toggle_test_awake", "request_test_awake",
                                        "finish_test_awake", "available_other_target",
-                                       "open_linkdesk_folder", "switch_storage", "upload_files", "move_file", "download_file",
+                                       "show_file_shortcuts", "switch_storage", "upload_files", "move_file", "download_file",
                                        "cast_event", "cast_start_timeout", "close", "footer_exit", "hide_to_background", "exit_application", "show_from_tray", "update_device_header",
                                        "change_wifi_connection", "cancel_pair_request", "finish_cancel_connect", "tray_action", "start", "defer_app_action", "set_apps_enabled", "direct_request", "direct_done", "forget_direct",
                                        "compute_device_flow", "render_device_flow", "choose_usb_headset", "update_headset_wireless_hint",
@@ -299,12 +299,43 @@ class StartupTests(unittest.TestCase):
         self.assertNotIn("记录", summary)
         self.assertIsNone(started)
 
-    def test_linkdesk_folder_opens_internal_storage(self):
-        methods = self.setup_methods(None)
-        window = Mock()
-        methods["open_linkdesk_folder"](window, None)
-        window.load_files.assert_called_once_with(
-            "Android/media/com.picoforge.linkdesk.companion/VR LinkDesk", notify=True, storage="internal")
+    def test_file_shortcuts_only_navigate_selected_internal_directory(self):
+        menu = Mock()
+        methods = self.setup_methods(SimpleNamespace(Menu=lambda: menu, ID_ANY=-1, EVT_MENU=1))
+        window = Mock(token="headset")
+        methods["show_file_shortcuts"](window, None)
+        window.load_files.assert_not_called()
+        self.assertEqual([call.args[1] for call in menu.Append.call_args_list],
+                         ["VR LinkDesk 文件夹", "相册", "截图", "录屏", "下载", "文档", "图片", "视频", "音乐"])
+        paths = [methods["LINKDESK_FOLDER"], "DCIM", "DCIM/Screenshots", "DCIM/ScreenRecording",
+                 "Download", "Documents", "Pictures", "Movies", "Music"]
+        for call, path in zip(menu.Bind.call_args_list, paths, strict=True):
+            call.args[1](None)
+            window.load_files.assert_called_once_with(path, notify=True, storage="internal")
+            window.load_files.reset_mock()
+        window.token = "different"
+        menu.Bind.call_args.args[1](None)
+        window.load_files.assert_not_called()
+        menu.Destroy.assert_called_once()
+
+    def test_view_headset_opens_only_requested_capture_folder(self):
+        menu = Mock()
+        methods = self.setup_methods(SimpleNamespace(Menu=lambda: menu, ID_ANY=-1, EVT_MENU=1))
+        window = Mock(token="headset")
+        methods["show_file_shortcuts"](window, None, media=True)
+        window.headset_media.PopupMenu.assert_called_once()
+        window.select.assert_not_called()
+        self.assertEqual([call.args[1] for call in menu.Append.call_args_list], ["截图", "录屏"])
+        for call, path in zip(menu.Bind.call_args_list, ["DCIM/Screenshots", "DCIM/ScreenRecording"], strict=True):
+            window.load_files.return_value = True
+            call.args[1](None)
+            window.load_files.assert_called_once_with(path, notify=True, storage="internal")
+            window.select.assert_called_once_with(methods["FILES_PAGE"])
+            window.reset_mock()
+            window.load_files.return_value = None
+            call.args[1](None)
+            window.select.assert_not_called()
+            window.reset_mock()
 
     def test_storage_switch_defers_selection_until_loading_target(self):
         switch = self.setup_methods(None)["switch_storage"]
@@ -1976,6 +2007,17 @@ class DesktopLayoutTests(unittest.TestCase):
         methods["direct_done"](window, "pair", {"ok": False, "error": "失败"})
         window.set_connection_loading.assert_called_with(window.direct_pair, False)
 
+    def test_failed_direct_status_discards_previous_usb_receipt(self):
+        methods = self.methods("Assistant", {"direct_done"})
+        window = Mock(closing=False, direct_busy=False, direct_state={"paired": True, "online": False,
+                      "headsetToken": "headset", "usbPairingVerified": True}, test_awake_future=None,
+                      setup_pair_token=None)
+        methods["direct_done"](window, "status", {"ok": False, "error": "失败"})
+        self.assertTrue(window.direct_state["paired"])
+        self.assertFalse(window.direct_state["usbPairingVerified"])
+        state = dict(usb=True, autoToken="headset", companionRunning=None)
+        self.assertFalse(device_flow.companion_connected(state, window.direct_state))
+
     def test_connection_spinner_does_not_change_button_label_or_width(self):
         methods = self.methods("Assistant", {"set_connection_loading", "animate_connection_loading"})
         methods.update(ACTION_ICON_SIZE=16, CHECK_PATH="spinner", icon_bitmap=Mock(return_value="frame"))
@@ -2515,10 +2557,12 @@ class MediaPlaybackTests(unittest.TestCase):
         assistant = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'Assistant')
         functions = [n for n in assistant.body if isinstance(n, ast.FunctionDef)
                      and n.name in ('open_media_at', 'open_media_folder', 'close_file_preview',
-                                    'recording_stop_done', 'recording_done')]
+                                    'recording_stop_done', 'recording_done', 'toggle_headset_recording',
+                                    'start_headset_recording')]
         frame = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
                      and n.name == 'protection_lock_frame')
-        scope = {'os': os}
+        scope = {'os': os, 'wx': Mock(), 'events': Mock(), 'desk': Mock(),
+                 'uuid4': lambda: SimpleNamespace(hex='a' * 32)}
         exec(compile(ast.Module(body=functions + [frame], type_ignores=[]), str(source), 'exec'), scope)
         cls.methods = scope
 
@@ -2550,7 +2594,7 @@ class MediaPlaybackTests(unittest.TestCase):
         assistant = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'Assistant')
         method = next(n for n in assistant.body if isinstance(n, ast.FunctionDef) and n.name == "build_other_page")
         labels = {n.value for n in ast.walk(method) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
-        self.assertTrue({"截图、录屏与投屏", "一键截图", "一键录制", "实时画面", "查看全部"} <= labels)
+        self.assertTrue({"截图、录屏与投屏", "一键截图", "一键录制", "实时画面", "查看本机", "查看头显"} <= labels)
         self.assertIn("暂无截图或录制", labels)
         self.assertTrue({"截图与录制历史", "打开所选文件"}.isdisjoint(labels))
         names = {n.attr for n in ast.walk(assistant) if isinstance(n, ast.Attribute)}
@@ -2568,6 +2612,28 @@ class MediaPlaybackTests(unittest.TestCase):
             folder.mkdir.assert_called_once_with(parents=True, exist_ok=True)
             open_folder.assert_called_once_with(folder)
         owner.toast.assert_not_called()
+
+    def test_recording_menu_selects_quality_and_stop_never_reopens_menu(self):
+        wx = self.methods["wx"]
+        wx.reset_mock()
+        menu = wx.Menu.return_value
+        button = Mock()
+        button.GetSize.return_value.height = 32
+        owner = SimpleNamespace(token="headset", recording_session=None, recording_stopping=False,
+                                auto_status={"deviceIdentity": {"model": "B3110"}},
+                                available_other_target=Mock(return_value=True), recording_button=button,
+                                media_worker=Mock(), update_other_controls=Mock(), toast=Mock(),
+                                recording_done=Mock(), recording_stop_done=Mock())
+        owner.start_headset_recording = self.methods["start_headset_recording"].__get__(owner)
+        self.methods["toggle_headset_recording"](owner, None)
+        self.assertEqual([c.args[1] for c in menu.Append.call_args_list[:2]], ["4K（3840×2160）", "2K（2560×1440）"])
+        owner.media_worker.submit.assert_not_called()
+        choose_2k = menu.Bind.call_args_list[1].args[1]
+        choose_2k(None)
+        self.assertEqual(owner.media_worker.submit.call_args.args[-4:], ("headset", "a" * 32, "start", "2K"))
+        self.methods["toggle_headset_recording"](owner, None)
+        self.assertEqual(owner.media_worker.submit.call_args.args[-3:], ("headset", "a" * 32, "stop"))
+        wx.Menu.assert_called_once()
 
     def test_recording_reports_stop_and_save_through_public_notice(self):
         owner = SimpleNamespace(closing=False, recording_session=("headset", "session"),

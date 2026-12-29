@@ -54,3 +54,101 @@ test('missing player or ambiguous end control cannot prove release', () => {
   assert.equal(step('control'), 'control');
   assert.deepEqual(clicks, []);
 });
+
+function capturePage(width, height) {
+  const canvases = [];
+  const recorders = [];
+  const createTrack = () => ({
+    stopped: false,
+    stop() { this.stopped = true; },
+    clone: () => createTrack(),
+    addEventListener() {},
+    removeEventListener() {}
+  });
+  class MediaStream {
+    constructor(tracks) { this.tracks = tracks; }
+    getTracks() { return this.tracks; }
+    getVideoTracks() { return this.tracks; }
+  }
+  const sourceTrack = createTrack();
+  const video = {
+    videoWidth: width, videoHeight: height, readyState: 4,
+    srcObject: new MediaStream([sourceTrack]),
+    addEventListener() {}, removeEventListener() {},
+    requestVideoFrameCallback(callback) { this.nextFrame = callback; return 1; },
+    cancelVideoFrameCallback() { this.nextFrame = null; }
+  };
+  const context = {
+    MediaStream,
+    MediaRecorder: class {
+      static isTypeSupported() { return true; }
+      constructor(stream, options) {
+        this.stream = stream;
+        this.options = options;
+        recorders.push(this);
+      }
+      start() { this.state = 'recording'; }
+      stop() { this.state = 'inactive'; this.onstop(); }
+    },
+    document: {
+      querySelector: () => video,
+      createElement() {
+        const draws = [];
+        const canvas = {
+          draws,
+          getContext: () => ({ fillRect() {}, drawImage: (_, ...coords) => draws.push(coords) }),
+          captureStream: () => new MediaStream([createTrack()])
+        };
+        canvases.push(canvas);
+        return canvas;
+      }
+    }
+  };
+  runInNewContext(readFileSync(join(__dirname, '../pico-cast/media-source.js'), 'utf8'), context);
+  return { capture: context.linkDeskVideoCapture, video, sourceTrack, canvases, recorders };
+}
+
+test('4K and 2K record exact pixel sizes and never stop the source track', async () => {
+  for (const [quality, width, height, bitrate] of [['4k', 3840, 2160, 25000000], ['2k', 2560, 1440, 12000000]]) {
+    const { capture, sourceTrack, canvases, recorders } = capturePage(3840, 2160);
+    capture.start(quality);
+    const [canvas] = canvases;
+    assert.equal(canvas.width, width);
+    assert.equal(canvas.height, height);
+    assert.deepEqual(canvas.draws[0], [0, 0, width, height]);
+    assert.equal(recorders[0].options.videoBitsPerSecond, bitrate);
+    capture.stop();
+    await Promise.resolve();
+    assert.equal(capture.take().finished, true);
+    assert.equal(recorders[0].stream.getTracks()[0].stopped, true);
+    assert.equal(sourceTrack.stopped, false);
+  }
+});
+
+test('insufficient source cannot be upscaled and original remains available', () => {
+  const { capture, canvases, recorders, sourceTrack } = capturePage(1920, 1080);
+  for (const quality of ['4k', '2k']) {
+    assert.equal(capture.start(quality).insufficientResolution, true);
+  }
+  assert.equal(canvases.length, 0);
+  assert.equal(recorders.length, 0);
+  capture.start('original');
+  assert.equal(recorders[0].options.videoBitsPerSecond, 12000000);
+  assert.equal(recorders[0].stream.getTracks().length, 1);
+  assert.notEqual(recorders[0].stream.getTracks()[0], sourceTrack);
+  capture.discard();
+  assert.equal(sourceTrack.stopped, false);
+});
+
+test('recording stops before rendering a frame below the chosen quality', async () => {
+  const { capture, video, canvases } = capturePage(3840, 2160);
+  capture.start('4k');
+  video.videoWidth = 1920;
+  video.videoHeight = 1080;
+  video.nextFrame();
+  await Promise.resolve();
+  assert.equal(canvases[0].draws.length, 1);
+  const result = capture.take();
+  assert.equal(result.finished, true);
+  assert.equal(result.resolutionChanged, true);
+});

@@ -211,6 +211,26 @@ class DirectLinkTests(unittest.TestCase):
         self.assertEqual(self.bridge.status(), {"online": False, "folder": "", "canDelete": False})
         self.assertEqual(self.bridge.list(), [])
 
+    def test_recording_quality_is_paired_fixed_choice_and_update_gated(self):
+        route = "/v1/recording-quality"
+        calls = []
+        def apply(quality):
+            calls.append(quality)
+            return {"quality": quality}
+        self.bridge.recording_quality_action = apply
+        self.assertEqual(self.request("POST", route, {"quality": "4K"}, token="x"*64)[0], 401)
+        for payload in ({}, {"quality": "8K"}, {"quality": "2K", "cmd": "extra"}, {"quality": []}):
+            self.assertEqual(self.request("POST", route, payload)[0], 400)
+        for quality in ("4K", "2K"):
+            status, body = self.request("POST", route, {"quality": quality})
+            self.assertEqual((status, json.loads(body)), (200, {"quality": quality}))
+        self.assertTrue(self.bridge.work_gate.begin())
+        try:
+            self.assertEqual(self.request("POST", route, {"quality": "2K"})[0], 409)
+        finally:
+            self.bridge.work_gate.end()
+        self.assertEqual(calls, ["4K", "2K"])
+
     def test_paired_headset_cannot_set_or_read_desktop_awake_control(self):
         for action in ("status", "on", "off"):
             self.assertEqual(self.request("POST", "/v1/awake", {"action": action})[0], 404)

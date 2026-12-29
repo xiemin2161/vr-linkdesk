@@ -229,7 +229,7 @@ def wireless_heartbeat(server, device, pin, secret, online):
         encoded = base64.urlsafe_b64encode(name.encode("utf-8")).decode("ascii").rstrip("=")
         name_proof = hmac.new(key, f"{payload}\n{encoded}".encode("ascii"), hashlib.sha256).hexdigest()
         name_fields = f" --es computerName {encoded} --es nameProof {name_proof}"
-    result = companion_command(server, device, f"am broadcast --receiver-foreground --include-stopped-packages "
+    result = companion_command(server, device, f"am broadcast --user current --receiver-foreground --include-stopped-packages "
                                f"-n {COMPANION_PACKAGE}/.WirelessHeartbeat "
                                f"--es pin {pin} --es timestamp {timestamp} --es proof {proof} --ez online {status}{name_fields}",
                                timeout=4)
@@ -244,7 +244,7 @@ def _paired_broadcast(server, device, pin, secret, action, host=""):
     if host:
         address(host)
     return companion_command(server, device,
-                               f"am broadcast --receiver-foreground --include-stopped-packages "
+                               f"am broadcast --user current --receiver-foreground --include-stopped-packages "
                                f"-a {COMPANION_PACKAGE}.{action} "
                                f"-n {COMPANION_PACKAGE}/.WirelessHeartbeat --es pin {pin} "
                                f"--es nonce {nonce} --es proof {proof}" + (f" --es host {host}" if host else ""),
@@ -1125,9 +1125,11 @@ def companion_running(device, server, token=None):
     try:
         result = companion_command(
             server, device,
-            prefix + f"if ! command -v pidof >/dev/null 2>&1; then echo UNAVAILABLE; "
-            f"elif pidof {COMPANION_PACKAGE} >/dev/null 2>&1; then echo RUNNING; "
-            f"else rc=$?; if [ \"$rc\" -eq 1 ]; then echo STOPPED; else echo \"UNKNOWN:$rc\"; fi; fi",
+            prefix + f"rc=127; if command -v pidof >/dev/null 2>&1; then pidof {COMPANION_PACKAGE} >/dev/null 2>&1; rc=$?; fi; "
+            'if [ "$rc" -eq 0 ]; then echo RUNNING; elif names=$(ps -A -o NAME 2>/dev/null); then '
+            f'if echo "$names" | grep -Fxq {COMPANION_PACKAGE}; then echo RUNNING; '
+            'elif [ "$?" -eq 1 ] && [ "$rc" -eq 1 ] && echo "$names" | grep -Fxq system_server; '
+            'then echo STOPPED; else echo UNAVAILABLE; fi; else echo UNAVAILABLE; fi',
             timeout=2 if token else 4)
     except (OSError, subprocess.SubprocessError):
         return None
@@ -1139,7 +1141,7 @@ def companion_running(device, server, token=None):
     return None
 
 
-def require_wireless_pairing(token, server, transport, *, locked=False):
+def require_wireless_pairing(token, server, transport, *, locked=False, require_receipt=False, live_receipts=None):
     if pairing_revoked(token):
         raise RuntimeError(REVOKED_PAIRING)
     peer = paired_peer()
@@ -1164,7 +1166,7 @@ def require_wireless_pairing(token, server, transport, *, locked=False):
         raise RuntimeError(OTHER_COMPUTER_PAIRED)
     if pairing_revoked(token):
         raise RuntimeError(REVOKED_PAIRING)
-    if (status == 0 and failures and failures[-1] == "RECEIPT"
+    if (not require_receipt and status == 0 and failures and failures[-1] == "RECEIPT"
             and peer.get("headsetToken") == token and companion_sleeping(transport, server)):
         if pairing_revoked(token):
             raise RuntimeError(REVOKED_PAIRING)
@@ -1177,6 +1179,8 @@ def require_wireless_pairing(token, server, transport, *, locked=False):
         raise RuntimeError(pairing_problem(status))
     if paired_peer() != peer:
         raise PairingProbeError("CHANGED")
+    if live_receipts is not None:
+        live_receipts.add((server, transport))
     return verified_profile
 
 
@@ -1875,7 +1879,7 @@ def configure_wireless(device, server, token, *, approve_network=None):
             raise PairedTLSError("WIFI_WHITELIST_FAILED", "未能将头显助手加入电池优化白名单。",
                                  "请保持 USB 调试连接后重试。")
         approve_current_wifi(device, server)
-        armed = cmd("启用头显后台保持无线调试", "am", "broadcast", "--receiver-foreground",
+        armed = cmd("启用头显后台保持无线调试", "am", "broadcast", "--user", "current", "--receiver-foreground",
                     "--include-stopped-packages", "-a",
                     COMPANION_PACKAGE + ".WIRELESS_ARM", "-n",
                     COMPANION_PACKAGE + "/.WirelessHeartbeat")
@@ -2642,7 +2646,7 @@ def stop_companion_automatic(server, target, secret, stamp):
     payload = f"VRLinkDeskWirelessStop/v1\n{pin}\n{stamp}".encode("ascii")
     proof = hmac.new(secret.encode("ascii"), payload, hashlib.sha256).hexdigest()
     result = companion_command(server, target,
-        f"am broadcast --receiver-foreground --include-stopped-packages "
+        f"am broadcast --user current --receiver-foreground --include-stopped-packages "
         f"-a {COMPANION_PACKAGE}.WIRELESS_STOP -n {COMPANION_PACKAGE}/.WirelessHeartbeat "
         f"--es pin {pin} --es timestamp {stamp} --es proof {proof}", timeout=5)
     if result.returncode or b"Broadcast completed: result=1" not in result.stdout.splitlines():
@@ -3140,9 +3144,10 @@ def _run(mode, ip=None, *, wifi_target=False, authenticated_peer=None, expected_
     peer = paired_peer()
     can_verify_wireless = bool(known and isinstance(peer, dict) and peer.get("headsetToken", "") in ("", known))
     confirmed = bool(can_verify_wireless and peer == authenticated_peer and peer.get("headsetToken") == known)
+    live_receipts = set()
     if mode == "status" and device and can_verify_wireless and not revoked and not confirmed:
         try:
-            require_wireless_pairing(known, usb_server, device)
+            require_wireless_pairing(known, usb_server, device, live_receipts=live_receipts)
             confirmed = True
         except RuntimeError:
             revoked = pairing_revoked(known)
@@ -3305,7 +3310,18 @@ def _run(mode, ip=None, *, wifi_target=False, authenticated_peer=None, expected_
             wifi_server, transport, endpoint, model, _ = automatic_route
             host = endpoint.split(":")[0] if ":" in endpoint else host
             online = True
-    if mode in ("on", "enable"):
+    # Preparation may have stopped after pairing but before saving the network record.
+    # Recover only this USB peer, using a fresh receipt and its live address.
+    recovering = bool(mode == "connect" and not enrolled and device and live_ip and not ip
+                      and model == "B3110" and known and (peer or {}).get("headsetToken") == known)
+    if recovering:
+        if headset_wifi_enabled(device, usb_server) is not True:
+            raise RuntimeError("请先在头显助手中开启无线调试。")
+        require_wireless_pairing(known, usb_server, device, require_receipt=True)
+        if shell(device, "getprop", "ro.adb.secure", server=usb_server) != "1":
+            raise RuntimeError("头显未启用 ADB 身份验证。")
+        online = False
+    elif mode in ("on", "enable"):
         if not device or not live_ip:
             raise RuntimeError("请连接 USB、允许调试并接入可信 Wi-Fi。")
         require_wireless_pairing(known, usb_server, device)
@@ -3328,7 +3344,7 @@ def _run(mode, ip=None, *, wifi_target=False, authenticated_peer=None, expected_
             auto_problem = "无法核对无线头显序列号，未连接。"
     if online and not automatic_route and mode not in ("disconnect", "auto-off", "auto-later") and not (mode == "off" and device):
         try:
-            wireless_profile = require_wireless_pairing(known, wifi_server, transport)
+            wireless_profile = require_wireless_pairing(known, wifi_server, transport, live_receipts=live_receipts)
         except RuntimeError as error:
             if mode != "status":
                 raise
@@ -3385,8 +3401,14 @@ def _run(mode, ip=None, *, wifi_target=False, authenticated_peer=None, expected_
         headset_wireless_ready = bool(online and enrolled)
         if not headset_wireless_ready and device and headset_wifi:
             try:
-                headset_wireless_ready = bool(usb_tls_port(device, usb_server, known) or listening
-                                              or (enrolled and companion_tls_port(device, usb_server, known)))
+                current_port = usb_tls_port(device, usb_server, known, expected_host=live_ip)
+                if not current_port and not listening and (enrolled or confirmed):
+                    current_port = companion_tls_port(device, usb_server, known)
+                headset_wireless_ready = bool(current_port or listening)
+                if current_port and live_ip:
+                    endpoint = live_ip + ":" + current_port
+                elif not listening and model == "B3110":
+                    endpoint = ""
             except RuntimeError:
                 pass
         wifi_pending = not online and not revoked and auto_problem == UNVERIFIED_PAIRING
@@ -3405,6 +3427,8 @@ def _run(mode, ip=None, *, wifi_target=False, authenticated_peer=None, expected_
         if ready and not revoked:
             current_device, current_server = (device, usb_server) if device and not wifi_only else (transport, wifi_server)
             running = companion_running(current_device, current_server, known)
+            if running is None and (current_server, current_device) in live_receipts:
+                running = True
             if (paired_peer() or {}).get("headsetToken") == known:
                 companion_version = installed_companion_version(current_device, current_server, known)
         usb_debugging = None
@@ -3490,10 +3514,16 @@ def _run(mode, ip=None, *, wifi_target=False, authenticated_peer=None, expected_
                     fresh_endpoint = usb_tls_endpoint(device, usb_server, live_ip, known)
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
                     fresh_endpoint = ""
+                if not fresh_endpoint and (peer or {}).get("headsetToken") == known:
+                    helper_port = companion_tls_port(device, usb_server, known)
+                    if helper_port:
+                        fresh_endpoint = live_ip + ":" + helper_port
                 if fresh_endpoint:
                     fresh.append(fresh_endpoint)
-            candidates = connect_endpoint_candidates(known, routes, *fresh)
-            if endpoint and endpoint not in candidates:
+            if recovering and not fresh:
+                raise RuntimeError("未读取到加密调试端口，请保持头显助手打开，在头显确认无线调试授权后重试。")
+            candidates = fresh if recovering else connect_endpoint_candidates(known, routes, *fresh)
+            if not recovering and endpoint and endpoint not in candidates:
                 candidates.append(endpoint)
             candidates = candidates[:6]
             if not candidates:
@@ -3510,7 +3540,7 @@ def _run(mode, ip=None, *, wifi_target=False, authenticated_peer=None, expected_
                         token, remote = identity(candidate, candidate_server)
                         if token != known:
                             raise RuntimeError("无线设备与登记头显不符，已停止。")
-                        require_wireless_pairing(known, candidate_server, candidate)
+                        require_wireless_pairing(known, candidate_server, candidate, locked=True, require_receipt=recovering)
                     except (RuntimeError, subprocess.SubprocessError) as error:
                         last_error = error
                         detail = str(error)

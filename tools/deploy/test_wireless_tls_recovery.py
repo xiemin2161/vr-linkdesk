@@ -17,6 +17,24 @@ ENDPOINT = "192.168.1.9:46593"
 
 
 class WirelessSetupCapabilityTests(TestCase):
+    def test_process_probe_requires_conclusive_negative_evidence(self):
+        if not Path("/bin/sh").is_file():
+            self.skipTest("Requires a POSIX shell to exercise the Android probe")
+        package = wireless.COMPANION_PACKAGE
+        for rc, names, expected in (
+            (1, "NAME", None), (1, "NAME system_server", False),
+            (1, "NAME system_server " + package, True),
+            (1, "NAME system_server " + package + ".other", False),
+            (127, "NAME system_server", None), (0, "", True),
+        ):
+            def probe(server, device, command, timeout):
+                shell = 'pidof(){ return "$code"; }; ps(){ printf "%s\\n" $rows; }; '
+                return subprocess.run(["/bin/sh", "-c", shell + command], capture_output=True,
+                                      env={"code": str(rc), "rows": names, "PATH": "/usr/bin:/bin"}, timeout=timeout)
+
+            with self.subTest(rc=rc, names=names), patch.object(wireless, "companion_command", side_effect=probe):
+                self.assertIs(wireless.companion_running("usb", None), expected)
+
     def test_transport_ready_before_shell_is_not_an_identity_mismatch(self):
         with patch.object(wireless, "peers", return_value=[[ENDPOINT, "device"]]), \
              patch.object(wireless, "identity", side_effect=[subprocess.TimeoutExpired("adb", 1), (TOKEN, "B3110")]), \
@@ -167,6 +185,7 @@ class WirelessSetupCapabilityTests(TestCase):
             [args[-1] for args in commands if args[:3] == ("service", "call", "adb")],
             ["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"])
         broadcast = next(args for args in commands if args[:2] == ("am", "broadcast"))
+        self.assertEqual(broadcast[2:4], ("--user", "current"))
         self.assertIn("--receiver-foreground", broadcast)
         self.assertIn("--include-stopped-packages", broadcast)
         self.assertIn(wireless.COMPANION_PACKAGE + ".WIRELESS_ARM", broadcast)

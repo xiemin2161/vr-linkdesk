@@ -408,7 +408,7 @@ enum DeviceFlowModel {
         } else if paired && operation == "prepare" {
             desktop = "正在完成无线调试准备，请保持头显唤醒和 USB 连接。"
         } else if paired && prepared {
-            desktop = "配对和无线调试准备已完成，请继续第 3 步。"
+            desktop = "已配对，请在第 3 步确认头显无线调试状态。"
         } else if paired {
             desktop = "配对已完成；请保持 USB 连接，点击「准备无线调试」完成无线调试授权。"
         } else if otherHeadset {

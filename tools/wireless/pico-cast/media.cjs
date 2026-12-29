@@ -49,10 +49,10 @@ class CastMedia {
     this.folder = folder;
   }
 
-  call(operation) {
+  call(operation, ...args) {
     return Promise.race([
       this.browser.executeJavaScriptInIsolatedWorld(47, [{
-        code: source + '\n;globalThis.linkDeskVideoCapture[' + JSON.stringify(operation) + ']();'
+        code: source + '\n;globalThis.linkDeskVideoCapture[' + JSON.stringify(operation) + '](' + args.map(value => JSON.stringify(value)).join(',') + ');'
       }]),
       delay(operation === 'screenshot' ? 10000 : 3000, undefined, { ref: false }).then(() => {
         throw new Error('capture timed out');
@@ -80,13 +80,18 @@ class CastMedia {
     }
   }
 
-  async begin() {
+  async begin(quality) {
     await mkdir(this.folder, { recursive: true, mode: 0o700 });
     const path = join(this.folder, randomUUID().replaceAll('-', '') + '.mp4');
     const temporary = path + '.partial';
     const file = await open(temporary, 'wx+', 0o600);
     try {
-      await this.call('start');
+      const result = await this.call('start', quality);
+      if (result?.insufficientResolution) {
+        const error = new Error('source resolution too small');
+        error.code = 'SOURCE_RESOLUTION';
+        throw error;
+      }
       this.recording = { path, temporary, file, size: 0, finished: false };
     } catch (error) {
       await file.close();
@@ -108,6 +113,7 @@ class CastMedia {
       recording.size += binary.length;
     }
     recording.finished = result.finished === true;
+    recording.resolutionChanged = result.resolutionChanged === true;
     return recording.finished;
   }
 
@@ -133,7 +139,7 @@ class CastMedia {
       if (interrupted) await recording.file.truncate(length);
       await recording.file.close();
       await link(recording.temporary, recording.path);
-      return { interrupted };
+      return { interrupted, resolutionChanged: recording.resolutionChanged };
     } finally {
       this.recording = undefined;
       await recording.file.close().catch(() => {});

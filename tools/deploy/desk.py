@@ -1,5 +1,6 @@
 """One verified headset per operation. No global ADB selection or shell on host."""
 import base64
+from contextlib import contextmanager
 import hashlib
 import json
 import uuid
@@ -866,7 +867,111 @@ def capture(token):
     return qr(token, preserve=True)
 
 
-def _pico_record(adb, root):
+_RECORDING_DIMENSIONS = {"4K": (3840, 2160), "2K": (2560, 1440)}
+_CAPTURE_PROPERTIES = ("res_w", "res_h", "vision_w", "vision_h")
+
+
+def recording_dimensions(quality):
+    if not isinstance(quality, str) or quality not in _RECORDING_DIMENSIONS:
+        raise RuntimeError("录制清晰度无效。")
+    return _RECORDING_DIMENSIONS[quality]
+
+
+def set_recording_resolution(adb, quality):
+    width, height = recording_dimensions(quality)
+    if adb("shell", "getprop", "ro.product.model", verify=True, timeout=8) not in ("B3110", "PICO Space Pro"):
+        raise RuntimeError("当前 PICO 头显尚未支持切换录制清晰度。")
+    names = ["debug.pxr.cap." + name for name in _CAPTURE_PROPERTIES]
+    values = tuple(map(str, (width, height, width, height)))
+
+    def read(name):
+        return adb("shell", "getprop", name, verify=True, timeout=8)
+
+    def write(name, value):
+        adb("shell", shlex.join(("setprop", name, value)), verify=True, timeout=8)
+        if read(name) != value:
+            raise RuntimeError("头显未接受录制清晰度设置。")
+
+    original = tuple(map(read, names))
+    changed = [(name, old, new) for name, old, new in zip(names, original, values) if old != new]
+    if not changed:
+        return False
+    refresh_attempted = False
+    try:
+        for name, _, value in changed:
+            write(name, value)
+        if tuple(map(read, names)) != values:
+            raise RuntimeError("头显录制清晰度设置未完整生效。")
+        refresh_attempted = True
+        adb("shell", "am", "force-stop", "com.picoxr.systemui", verify=True, timeout=12)
+        for _ in range(15):
+            time.sleep(1)
+            current_ui = adb("shell", "pidof com.picoxr.systemui || true", verify=True, timeout=8).strip()
+            # OS 6.3.3 may keep the persistent main UI process and restart only
+            # the decor process. Confirm liveness and settings, then inspect the MP4.
+            if current_ui and tuple(map(read, names)) == values:
+                return True
+        raise RuntimeError("头显系统界面未恢复。")
+    except Exception as exc:
+        restored = True
+        for name, previous, _ in changed:
+            try:
+                if read(name) != previous:
+                    write(name, previous)
+            except Exception:
+                restored = False
+        if not restored:
+            raise RuntimeError("录制清晰度设置失败，原设置未能完整恢复，请检查头显。") from exc
+        if refresh_attempted:
+            raise RuntimeError("录制清晰度设置失败，已恢复原属性，但未确认实际效果，请检查头显。") from exc
+        raise RuntimeError("录制清晰度设置失败，已恢复原设置，请检查头显。") from exc
+
+
+def video_dimensions(path):
+    """Read the video sample description without rewriting or decoding the original MP4."""
+    with Path(path).open("rb") as stream:
+        def boxes(start, end):
+            while start + 8 <= end:
+                stream.seek(start)
+                header = stream.read(8)
+                size, kind = int.from_bytes(header[:4], "big"), header[4:]
+                payload = start + 8
+                if size == 1:
+                    size = int.from_bytes(stream.read(8), "big")
+                    payload += 8
+                elif size == 0:
+                    size = end - start
+                if size < payload - start or start + size > end:
+                    raise RuntimeError("录制文件结构不完整。")
+                yield kind, payload, start + size
+                start += size
+
+        def children(box, kind):
+            return [child for child in boxes(box[1], box[2]) if child[0] == kind]
+
+        end = stream.seek(0, 2)
+        for movie in children((b"", 0, end), b"moov"):
+            for track in children(movie, b"trak"):
+                for media in children(track, b"mdia"):
+                    for handler in children(media, b"hdlr"):
+                        stream.seek(handler[1] + 8)
+                        if stream.read(4) != b"vide":
+                            continue
+                        for info in children(media, b"minf"):
+                            for table in children(info, b"stbl"):
+                                for desc in children(table, b"stsd"):
+                                    for _, start, finish in boxes(desc[1] + 8, desc[2]):
+                                        if start + 28 > finish:
+                                            continue
+                                        stream.seek(start + 24)
+                                        width = int.from_bytes(stream.read(2), "big")
+                                        height = int.from_bytes(stream.read(2), "big")
+                                        if width and height:
+                                            return width, height
+    raise RuntimeError("录制文件未包含可核验的视频尺寸。")
+
+
+def _pico_record(adb, root, quality=None):
     directory = "/sdcard/DCIM/ScreenRecording"
 
     def listing():
@@ -883,6 +988,9 @@ def _pico_record(adb, root):
 
     adb("shell", "mkdir", "-m", "700", root, verify=True, timeout=8)
     adb("shell", "cmd", "power", "wakeup", verify=True, timeout=10)
+    if quality is not None:
+        with events.phase("设置录制清晰度", "RECORD_QUALITY", "正在设置头显录制清晰度。", "请检查头显系统界面和连接。"):
+            set_recording_resolution(adb, quality)
     before = listing()
     control("Start")
     try:
@@ -905,9 +1013,28 @@ def _pico_record(adb, root):
     raise RuntimeError("未找到完整录制，请检查头显录屏目录。")
 
 
-def recording(token, session, action):
-    if not re.fullmatch("[0-9a-f]{32}", session) or action not in ("start", "stop"):
+@contextmanager
+def recording_lock(token):
+    path = w.folder / ("recording-" + hashlib.sha256(token.encode()).hexdigest() + ".lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as lock:
+        try:
+            lock.seek(0)
+            if w.windows:
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError("头显正在录制或切换清晰度，请稍候。") from exc
+        yield
+
+
+def recording(token, session, action, quality=None):
+    if not re.fullmatch("[0-9a-f]{32}", session) or action not in ("start", "stop") or (action == "stop" and quality is not None):
         raise RuntimeError("录制参数无效。")
+    dimensions = recording_dimensions(quality) if quality is not None else None
     _, kind, adb = bind(token)
     root = "/data/local/tmp/linkdesk-" + session
     if action == "stop":
@@ -917,14 +1044,15 @@ def recording(token, session, action):
                 verify=True, timeout=10)
         return {"ok": True}
     # The shell only signals its own child. A lost connection cannot redirect a stop.
+    options = (f"--size {dimensions[0]}x{dimensions[1]} --bit-rate 20000000" if dimensions else "--bit-rate 6000000")
     command = (f"mkdir -m 700 {root} && cd {root} || exit 1; "
-               "screenrecord --bit-rate 6000000 --time-limit 180 clip.mp4 & pid=$!; "
+               f"screenrecord {options} --time-limit 180 clip.mp4 & pid=$!; "
                "while kill -0 $pid 2>/dev/null; do "
                "if [ -f stop ]; then kill -INT $pid; break; fi; sleep 1; done; wait $pid")
     native = kind == "pico" and adb("shell", "dumpsys app_function | grep SystemControlStartScreenRecordingImpl >/dev/null && echo yes || true", verify=True, timeout=10) == "yes"
-    with events.phase("录制头显画面", "RECORD_CAPTURE", "正在录制头显画面。", "请检查头显连接和录制状态。"):
+    with recording_lock(token), events.phase("录制头显画面", "RECORD_CAPTURE", "正在录制头显画面。", "请检查头显连接和录制状态。"):
         if native:
-            remote = _pico_record(adb, root)
+            remote = _pico_record(adb, root, quality)
         else:
             adb("shell", command, verify=True, timeout=200)
             remote = root + "/clip.mp4"
@@ -942,12 +1070,19 @@ def recording(token, session, action):
     import os
     os.link(partial, path)
     partial.unlink()
-    events.step("保存录屏", "succeeded", "RECORD_SAVED", "已核验完整录屏并保存到本机。")
     try:
         adb("shell", "rm", "-f", root + "/stop", *([] if native else [remote]), verify=True, timeout=10)
         adb("shell", "rmdir", root, verify=True, timeout=10)
     except (RuntimeError, OSError, subprocess.SubprocessError):
         pass
+    if dimensions is not None:
+        try:
+            actual = video_dimensions(path)
+        except RuntimeError as exc:
+            raise RuntimeError("录制文件已保存到本机，但未能核验清晰度。") from exc
+        if actual != dimensions:
+            raise RuntimeError(f"录制文件已保存到本机，实际尺寸为 {actual[0]}×{actual[1]}，未达到所选 {quality}。")
+    events.step("保存录屏", "succeeded", "RECORD_SAVED", "已核验完整录屏并保存到本机。")
     return {"ok": True, "path": str(path)}
 
 

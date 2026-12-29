@@ -1194,7 +1194,7 @@ def action_style(label):
         "连接": "link", "配对": "link", "准备无线调试": "link", "开启自动重连": "arrow.clockwise",
         "关闭自动重连": "power", "移动": "folder.move", "复制": "doc.on.doc",
         "详情": "info.circle", "诊断": "stethoscope",
-        "VR LinkDesk 文件夹": "tray", "根目录": "folder", "返回": "arrow.turn.up.left",
+        "快捷入口": "tray", "根目录": "folder", "返回": "arrow.turn.up.left",
         "返回首页": "chevron.left", "排序": "arrow.up.arrow.down", "新建文件夹": "folder.badge.plus",
         "选择文件": "doc", "选择文件夹": "folder", "上传文件": "arrow.up.circle", "下载": "arrow.down",
         "粘贴电脑内容": "clipboard", "恢复": "arrow.uturn.backward", "关闭": "power", "重新设置": "gearshape",
@@ -1747,14 +1747,14 @@ class DeskButton(GenButton):
                     text = text[:i] + "…"
                     break
         tw, th = dc.GetTextExtent(text)
-        x = dip(14) if self.kind == "nav" else inset if self.kind == "plain" else (width - tw - extra) // 2
+        x = dip(14) if self.kind == "nav" else inset if self.kind == "plain" else (width - tw - extra - arrow_extra) // 2
         if hasattr(self, "start_padding"):
             x = dip(self.start_padding)
         if icon:
             dc.DrawBitmap(icon, x, (height - icon.GetHeight()) // 2, True)
         draw_text(dc, text, x + extra, (height - th) // 2)
         if self.arrow:
-            dc.DrawBitmap(self.arrow, width - self.arrow.GetWidth() - inset if isinstance(self, StorageMenu) else x + tw + dip(8), (height - self.arrow.GetHeight()) // 2, True)
+            dc.DrawBitmap(self.arrow, width - self.arrow.GetWidth() - inset if isinstance(self, StorageMenu) else x + extra + tw + dip(8), (height - self.arrow.GetHeight()) // 2, True)
         if self.kind == "drop":
             gc = wx.GraphicsContext.Create(dc)
             if gc:
@@ -4753,12 +4753,20 @@ class Assistant(wx.Frame):
         self.clip_send = action(clipboard_actions, "发送到头显", self.send_clipboard, True, kind="primary", icon="arrow.up")
         content.Add(clipboard_actions, 0, wx.EXPAND)
 
-        capture_row = section("截图、录屏与投屏", GLYPHS["video"])
+        section("截图、录屏与投屏", GLYPHS["video"])
+        capture_row = wx.BoxSizer(wx.HORIZONTAL)
+        content.Add(capture_row, 0, wx.EXPAND | wx.TOP, dip(12))
         self.capture_button = action(capture_row, "一键截图", self.capture_headset, True, kind="primary", icon="camera")
         self.recording_button = action(capture_row, "一键录制", self.toggle_headset_recording, True, icon="record.circle")
-        self.recording_button.SetToolTip("每次最多录制 3 分钟")
-        folder = action(capture_row, "查看全部", self.open_media_folder, icon="folder")
+        self.recording_button.SetToolTip("每次最多录制 3 分钟，切换前请停止录屏、投屏和串流，可能短暂重启头显系统界面")
+        folder = action(capture_row, "查看本机", self.open_media_folder, icon="folder")
         folder.SetToolTip("打开本机截图与录屏文件夹")
+        self.headset_media = action(capture_row, "查看头显",
+                                    lambda event: self.show_file_shortcuts(event, media=True), True, icon="vision.pro")
+        self.headset_media.arrow = icon_bitmap(dip(12), GLYPHS["chevron.down"], stroke="#394255")
+        self.headset_media.InvalidateBestSize()
+        self.headset_media.SetMinSize(self.headset_media.DoGetBestSize())
+        self.headset_media.SetToolTip("在文件管理中查看头显截图或录屏")
         action(capture_row, "实时画面", self.open_live_capture, icon="video")
         self.recent_media = wx.Panel(scroller)
         recent_body = wx.BoxSizer(wx.VERTICAL)
@@ -4813,6 +4821,10 @@ class Assistant(wx.Frame):
         recording.SetForegroundColour(colour)
         recording.icon = icon_bitmap(
             self.FromDIP(16), GLYPHS["stop.fill" if active_recording else "record.circle"], stroke=colour)
+        recording.arrow = None if active_recording else icon_bitmap(self.FromDIP(12), GLYPHS["chevron.down"], stroke=colour)
+        recording.InvalidateBestSize()
+        recording.SetMinSize((recording.DoGetBestSize().width, self.FromDIP(CONTROL_HEIGHT)))
+        recording.GetParent().Layout()
         if self.recording_session:
             token, _ = self.recording_session
             recording.Enable(token == self.token and not self.recording_stopping)
@@ -5289,13 +5301,35 @@ class Assistant(wx.Frame):
         else:
             if not self.available_other_target():
                 return
-            session = uuid4().hex
-            self.recording_session = (token, session)
-            self.recording_button.SetLabel("停止录制")
-            self.toast("正在启动头显录制，最长 3 分钟。", info=True)
-            future = self.media_worker.submit(events.execute, "截图、录屏与投屏", "头显录制",
-                                              desk.recording, token, session, "start")
-            future.add_done_callback(lambda result: wx.CallAfter(self.recording_done, session, result))
+            menu = wx.Menu()
+            try:
+                identity = self.auto_status.get("deviceIdentity") or {}
+                model = identity.get("model") or self.auto_status.get("model")
+                quest = self.auto_status.get("vendor") == "quest"
+                selectable = model in ("B3110", "PICO Space Pro") or quest
+                choices = (("4K", "4K（3840×2160）"), ("2K", "2K（2560×1440）")) if selectable else ((None, "系统默认"),)
+                for quality, label in choices:
+                    item = menu.Append(wx.ID_ANY, label)
+                    menu.Bind(wx.EVT_MENU, lambda _, value=quality: self.start_headset_recording(token, value), item)
+                if selectable and not quest:
+                    menu.AppendSeparator()
+                    menu.Append(wx.ID_ANY, "切换前请停止录屏、投屏和串流").Enable(False)
+                    menu.Append(wx.ID_ANY, "可能短暂重启头显系统界面").Enable(False)
+                self.recording_button.PopupMenu(menu, (0, self.recording_button.GetSize().height))
+            finally:
+                menu.Destroy()
+        self.update_other_controls()
+
+    def start_headset_recording(self, token, quality):
+        if self.recording_session or self.token != token or not self.available_other_target():
+            return
+        session = uuid4().hex
+        self.recording_session = (token, session)
+        self.recording_button.SetLabel("停止录制")
+        self.toast("正在启动头显" + (f" {quality} " if quality else "") + "录制，最长 3 分钟。", info=True)
+        future = self.media_worker.submit(events.execute, "截图、录屏与投屏", "头显录制",
+                                          desk.recording, token, session, "start", quality)
+        future.add_done_callback(lambda result: wx.CallAfter(self.recording_done, session, result))
         self.update_other_controls()
 
     def recording_stop_done(self, session, future):
@@ -5319,8 +5353,12 @@ class Assistant(wx.Frame):
         try:
             if not future.result().get("path"):
                 raise RuntimeError("未收到录制文件。")
-        except Exception:
-            self.toast("录制失败，请检查头显连接和电脑存储空间。", True)
+        except Exception as exc:
+            message = str(exc)
+            if not message.startswith(("录制清晰度设置失败", "当前 PICO 头显尚未支持", "录制文件已保存到本机", "头显正在录制或切换清晰度")):
+                message = "录制失败，请检查头显连接和电脑存储空间。"
+            self.refresh_media_previews()
+            self.toast(message, True)
             return
         self.refresh_media_previews()
         self.toast("录制已保存到电脑。")
@@ -6658,9 +6696,12 @@ class Assistant(wx.Frame):
 
         self.file_upload = DeskButton(page, label="上传文件", kind="primary")
         self.file_mkdir = DeskButton(page, label="新建文件夹", kind="compact")
-        self.file_shared = DeskButton(page, label="VR LinkDesk 文件夹", kind="compact")
-        self.file_shared.SetToolTip("打开内部存储中的 VR LinkDesk 文件夹")
-        self.file_shared.Bind(wx.EVT_BUTTON, self.open_linkdesk_folder)
+        self.file_shared = DeskButton(page, label="快捷入口", kind="compact")
+        self.file_shared.arrow = icon_bitmap(self.FromDIP(12), GLYPHS["chevron.down"], stroke="#394255")
+        self.file_shared.InvalidateBestSize()
+        self.file_shared.SetMinSize(self.file_shared.DoGetBestSize())
+        self.file_shared.SetToolTip("打开头显内部存储中的常用文件夹")
+        self.file_shared.Bind(wx.EVT_BUTTON, self.show_file_shortcuts)
         self.file_upload.SetToolTip("也可拖入多个文件或文件夹，直接上传到当前目录")
         self.file_upload.Bind(wx.EVT_BUTTON, self.pick_upload)
         self.file_mkdir.Bind(wx.EVT_BUTTON, self.make_folder)
@@ -6857,8 +6898,26 @@ class Assistant(wx.Frame):
         if not self.advance_cleanup():
             self.fetch_file_thumbs()
 
-    def open_linkdesk_folder(self, event):
-        self.load_files(LINKDESK_FOLDER, notify=True, storage="internal")
+    def show_file_shortcuts(self, event, *, media=False):
+        token = self.token
+        button = self.headset_media if media else self.file_shared
+        captures = (("截图", "DCIM/Screenshots"), ("录屏", "DCIM/ScreenRecording"))
+        choices = captures if media else (("VR LinkDesk 文件夹", LINKDESK_FOLDER),
+                   ("相册", "DCIM"), *captures,
+                   ("下载", "Download"), ("文档", "Documents"), ("图片", "Pictures"),
+                   ("视频", "Movies"), ("音乐", "Music"))
+        menu = wx.Menu()
+        try:
+            for label, path in choices:
+                item = menu.Append(wx.ID_ANY, label)
+                def choose(evt, directory=path):
+                    if token and token == self.token:
+                        if self.load_files(directory, notify=True, storage="internal") and media:
+                            self.select(FILES_PAGE)
+                menu.Bind(wx.EVT_MENU, choose, item)
+            button.PopupMenu(menu, (0, button.GetSize().height))
+        finally:
+            menu.Destroy()
 
     def accept_file_root(self, token, items):
         if (self.closing or not token or self.token != token or self.file_token != token
@@ -6910,6 +6969,7 @@ class Assistant(wx.Frame):
             return
         self.submit(lambda: desk.files(token, "list", path, storage=target_storage), done,
                     refresh_status=False, loading="files")
+        return True
 
     def drag_file(self, view, index):
         if (self.file_drag or not self.file_actions_ready()
@@ -8534,8 +8594,8 @@ class Assistant(wx.Frame):
                     self.verified_assistant_at = strftime("%Y年%m月%d日 %H:%M:%S")
                 elif old.get("headsetToken") != self.direct_state.get("headsetToken"):
                     self.verified_assistant_at = ""
-            elif old.get("online"):
-                self.direct_state = dict(old, online=False, wirelessReady=False)
+            elif old.get("online") or old.get("usbPairingVerified"):
+                self.direct_state = dict(old, online=False, wirelessReady=False, usbPairingVerified=False)
             self.set_connection_loading(self.direct_pair, bool(self.direct_state.get("awaitingConfirmation")))
             if (result["ok"] and old.get("awaitingConfirmation") and not self.direct_state.get("awaitingConfirmation")
                     and not (self.direct_state.get("online") or self.direct_state.get("usbPairingVerified"))

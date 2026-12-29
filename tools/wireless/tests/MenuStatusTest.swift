@@ -74,6 +74,13 @@ import Combine
         observed.companionRunning = true
         precondition(observed.companionConnected(nil), "running assistant over an authorized USB route")
         precondition(!observed.companionConnected(pendingHelper), "pending pairing must not be considered connected")
+        var verifiedUSB = helper
+        verifiedUSB.online = false
+        verifiedUSB.usbPairingVerified = true
+        observed.companionRunning = nil
+        precondition(observed.companionConnected(verifiedUSB))
+        verifiedUSB.usbPairingVerified = false
+        precondition(!observed.companionConnected(verifiedUSB))
         observed.companionRunning = false
         precondition(observed.companionConnected(helper), "matched direct online evidence")
         observed.token = "B"; observed.autoToken = "B"; observed.companionRunning = true

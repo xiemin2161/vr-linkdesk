@@ -93,7 +93,7 @@ final class DirectSession: ObservableObject {
         var online: Bool
         let host: String
         let awaitingConfirmation: Bool?
-        let usbPairingVerified: Bool?
+        var usbPairingVerified: Bool?
         let pairingHint: String?
         let headsetToken: String?
         var pairedDeviceLabel: String? = nil
@@ -212,6 +212,7 @@ final class DirectSession: ObservableObject {
             case .failure:
                 if retry { self.refresh(link, retry:false, verifyPairing:verifyPairing) }
                 else {
+                    self.status?.usbPairingVerified = false
                     let pairingPending = self.pairingAwaitingStatus || self.afterPairing != nil
                     if pairingPending { self.status = nil }
                     else if Date().timeIntervalSince(self.lastContact ?? .distantPast) >= 15 {

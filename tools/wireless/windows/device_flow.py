@@ -68,8 +68,10 @@ def companion_connected(state, direct):
     target = companion_target(state, direct)
     if not target:
         return False
-    return bool(state.get("companionRunning") is True or
-                (direct.get("paired") and direct.get("online") and direct.get("headsetToken") == target))
+    matched = bool(direct.get("paired") and direct.get("headsetToken") == target)
+    return bool(state.get("companionRunning") is True or (matched and direct.get("online")) or
+                (matched and state.get("usb") and direct.get("usbPairingVerified") is True
+                 and state.get("companionRunning") is not False))
 
 
 def identity_values(identity):
@@ -375,7 +377,7 @@ def describe(status=None, direct=None, *, needs_repair=False, operation=""):
     elif operation == "prepare":
         pair_desktop = "正在准备助手权限与当前 Wi-Fi 授权，请保持 USB。"
     elif paired and prepared:
-        pair_desktop = "配对和无线调试准备已完成，请继续第 3 步。"
+        pair_desktop = "已配对，请在第 3 步确认头显无线调试状态。"
     elif has_pairing:
         pair_desktop = "保持 USB 连接，点击「准备无线调试」。"
     elif usb and not auto_ready:

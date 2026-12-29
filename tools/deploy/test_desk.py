@@ -1,6 +1,8 @@
 import os
 import shlex
 from contextlib import nullcontext
+from tempfile import TemporaryDirectory
+from pathlib import Path
 import unittest
 from unittest.mock import patch, Mock
 
@@ -503,3 +505,114 @@ class TestAwakeTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.call("on")
         self.assertEqual(self.current, "30")
+
+
+class RecordingQualityTests(unittest.TestCase):
+    @staticmethod
+    def movie(width, height):
+        def box(kind, payload):
+            return (len(payload) + 8).to_bytes(4, "big") + kind + payload
+        video = box(b"avc1", b"\x00" * 24 + width.to_bytes(2, "big") + height.to_bytes(2, "big"))
+        description = box(b"stsd", b"\x00" * 7 + b"\x01" + video)
+        handler = box(b"hdlr", b"\x00" * 8 + b"vide")
+        media = box(b"mdia", handler + box(b"minf", box(b"stbl", description)))
+        audio = box(b"trak", box(b"mdia", box(b"hdlr", b"\x00" * 8 + b"soun")))
+        return box(b"ftyp", b"isom") + box(b"moov", audio + box(b"trak", media))
+
+    def setUp(self):
+        self.values = {"debug.pxr.cap." + k: "" for k in desk._CAPTURE_PROPERTIES}
+        self.pid = "100"
+        self.restarts = 0
+        self.reject = None
+        self.adb = Mock(side_effect=self.call)
+
+    def call(self, *args, **kwargs):
+        self.assertTrue(kwargs.get("verify"))
+        if args[:2] == ("shell", "getprop"):
+            return "B3110" if args[2] == "ro.product.model" else self.values[args[2]]
+        if args[1].startswith("setprop "):
+            _, key, value = shlex.split(args[1])
+            if key != self.reject:
+                self.values[key] = value
+        elif args[:3] == ("shell", "am", "force-stop"):
+            self.restarts += 1
+            # PICO OS 6.3.3 can retain the main SystemUI process across a refresh.
+            self.pid = "100"
+        elif args[1] == "pidof com.picoxr.systemui || true":
+            return self.pid
+        else:
+            self.fail(f"Unexpected adb call: {args}")
+        return ""
+
+    def test_quality_controls_both_property_pairs_and_restarts_once(self):
+        self.assertEqual(desk.recording_dimensions("4K"), (3840, 2160))
+        self.assertEqual(desk.recording_dimensions("2K"), (2560, 1440))
+        with patch.object(desk.time, "sleep"):
+            self.assertTrue(desk.set_recording_resolution(self.adb, "4K"))
+            self.assertFalse(desk.set_recording_resolution(self.adb, "4K"))
+        self.assertEqual(tuple(self.values.values()), ("3840", "2160", "3840", "2160"))
+        self.assertEqual(self.restarts, 1)
+
+    def test_failed_property_update_rolls_back_without_restarting(self):
+        self.reject = "debug.pxr.cap.vision_w"
+        with patch.object(desk.time, "sleep"), self.assertRaisesRegex(RuntimeError, "已恢复原设置"):
+            desk.set_recording_resolution(self.adb, "2K")
+        self.assertEqual(tuple(self.values.values()), ("", "", "", ""))
+        self.assertEqual(self.restarts, 0)
+
+    def test_invalid_quality_and_unrelated_model_are_rejected(self):
+        with self.assertRaisesRegex(RuntimeError, "清晰度无效"):
+            desk.set_recording_resolution(self.adb, "720p")
+        self.adb.assert_not_called()
+        self.adb.side_effect = None
+        self.adb.return_value = "PICO 4"
+        with self.assertRaisesRegex(RuntimeError, "尚未支持"):
+            desk.set_recording_resolution(self.adb, "4K")
+        self.adb.assert_called_once_with("shell", "getprop", "ro.product.model", verify=True, timeout=8)
+
+    def test_video_dimensions_comes_from_video_track_after_audio(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "clip.mp4"
+            path.write_bytes(self.movie(2560, 1440))
+            self.assertEqual(desk.video_dimensions(path), (2560, 1440))
+            with self.assertRaisesRegex(RuntimeError, "结构不完整"):
+                path.write_bytes(self.movie(3840, 2160)[:-1])
+                desk.video_dimensions(path)
+
+    def test_recording_lock_rejects_concurrent_start_but_releases_for_next(self):
+        with TemporaryDirectory() as temp, patch.object(desk.w, "folder", Path(temp)):
+            with desk.recording_lock("verified"):
+                with self.assertRaisesRegex(RuntimeError, "正在录制"):
+                    with desk.recording_lock("verified"):
+                        self.fail("Second owner acquired the same lock")
+            with desk.recording_lock("verified"):
+                pass
+
+    def test_native_size_mismatch_is_reported_without_rewriting_or_deleting_video(self):
+        movie = self.movie(1920, 1080)
+        native = "/sdcard/DCIM/ScreenRecording/ScreenRecording_2026.12.20-12.30.00.mp4"
+        token, session = "headset", "a" * 32
+        def transfer(*args, **kwargs):
+            if args[0] == "exec-out":
+                kwargs["destination"].write(movie)
+                return b""
+            if args[1].startswith("dumpsys app_function"):
+                return "yes"
+            if args[:2] == ("shell", "stat"):
+                return str(len(movie))
+            if args[:2] in (("shell", "rm"), ("shell", "rmdir")):
+                self.assertNotIn(native, args)
+                return ""
+            self.fail(f"Unexpected adb call: {args}")
+        adb = Mock(side_effect=transfer)
+        with TemporaryDirectory() as temp, patch.object(desk.Path, "home", return_value=Path(temp)), \
+                patch.object(desk.w, "folder", Path(temp)), patch.object(desk, "bind", return_value=(token, "pico", adb)), \
+                patch.object(desk, "_pico_record", return_value=native) as record:
+            with self.assertRaisesRegex(RuntimeError, "实际尺寸为 1920×1080"):
+                desk.recording(token, session, "start", "4K")
+            record.assert_called_once_with(adb, "/data/local/tmp/linkdesk-" + session, "4K")
+            paths = list(Path(temp).rglob("*.mp4"))
+            self.assertEqual(len(paths), 1)
+            self.assertEqual(paths[0].read_bytes(), movie)
+            adb.assert_any_call("shell", "rm", "-f", "/data/local/tmp/linkdesk-" + session + "/stop", verify=True, timeout=10)
+            adb.assert_any_call("shell", "rmdir", "/data/local/tmp/linkdesk-" + session, verify=True, timeout=10)

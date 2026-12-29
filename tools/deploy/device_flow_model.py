@@ -197,7 +197,7 @@ def describe(status, pairing=None, operation=""):
     elif revoked:
         pair_desktop = "配对已失效；请确认 USB 已连接，点击「重新配对」后再在头显中确认。"
     elif paired and prepared:
-        pair_desktop = "配对和无线调试准备已完成，请继续第 3 步。"
+        pair_desktop = "已配对，请在第 3 步确认头显无线调试状态。"
     elif paired:
         pair_desktop = "保持 USB 连接，点击「准备无线调试」完成第 2 步。"
     elif usb:

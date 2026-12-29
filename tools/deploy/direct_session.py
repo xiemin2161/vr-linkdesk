@@ -165,6 +165,7 @@ class Session:
         bridge.headset_log_sink = lambda lines: self.receive_headset_logs(peer, bridge, lines)
         bridge.stop_receipt = lambda stamp: w.acknowledge_wireless_stop(peer, stamp) if (
             self.peer is peer and self.bridge is bridge and not self.pending and not self.pairing_was_revoked()) else None
+        bridge.recording_quality_action = lambda quality: self.recording_quality(peer, bridge, quality)
         bridge.disconnect_action = lambda: self.disconnect_wifi(peer, bridge)
         bridge.revoke_action = lambda acknowledge: self.revoke_from_headset(peer, bridge, acknowledge)
         bridge.revocation_check = lambda: self.peer is peer and self.pairing_was_revoked()
@@ -273,6 +274,27 @@ class Session:
                     self.pairing_hint = ""
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
             pass
+
+    def recording_quality(self, peer, bridge, quality):
+        import desk
+
+        def changed():
+            return (self.pending or self.peer is not peer or self.bridge is not bridge
+                    or self.pairing_was_revoked())
+
+        token = peer.get("headsetToken")
+        if changed() or not isinstance(token, str) or not HEX_ID.fullmatch(token):
+            raise ProtocolError(403, "请先确认当前头显的配对。")
+        try:
+            _, kind, adb = desk.bind(token, cancelled=changed)
+            if kind != "pico" or adb("shell", "getprop", "ro.product.model", verify=True, timeout=6) not in (
+                    "B3110", "PICO Space Pro"):
+                raise ProtocolError(422, "仅支持 PICO Space Pro。")
+            with desk.recording_lock(token):
+                desk.set_recording_resolution(adb, quality)
+            return {"quality": quality}
+        except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
+            raise ProtocolError(409, "未确认内录画质，请检查头显调试连接。") from exc
 
     def disconnect_wifi(self, peer, bridge):
         if self.pending or self.peer is not peer or self.bridge is not bridge or self.pairing_was_revoked():

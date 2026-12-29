@@ -104,6 +104,17 @@ class WindowsDeviceFlowTests(unittest.TestCase):
         self.assertEqual(device_flow.describe(status(usb=False, online=False, companionRunning=True),
                                               dict(peer, online=True))["pair"]["assistant"], "未连接")
 
+    def test_assistant_connection_accepts_current_usb_receipt_when_process_probe_is_unknown(self):
+        state = status(pairingVerified=True, companionRunning=None)
+        peer = dict(paired=True, online=False, usbPairingVerified=True, headsetToken=TOKEN)
+        self.assertTrue(device_flow.companion_connected(state, peer))
+        self.assertEqual(device_flow.describe(state, peer)["pair"]["assistant"], "已连接")
+        for update in (dict(usb=False), dict(companionRunning=False), dict(wifiPairingRevoked=True)):
+            self.assertFalse(device_flow.companion_connected(dict(state, **update), peer))
+        for update in (dict(usbPairingVerified=False), dict(headsetToken="other"),
+                       dict(awaitingConfirmation=True), dict(paired=False)):
+            self.assertFalse(device_flow.companion_connected(state, dict(peer, **update)))
+
     def test_specific_failures_outrank_generic_summary_and_unrelated_steps(self):
         rows = [dict(task="设备连接状态", state="failed", code="USB_QUERY_FAILED", stage="发现", message="无法读取"),
                 dict(state="succeeded", code="WIFI_DISCONNECTED"),

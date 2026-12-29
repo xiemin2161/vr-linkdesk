@@ -42,6 +42,34 @@ class UpdateHandoffTests(unittest.TestCase):
             self.assertTrue(session.request({"op": "begin-update-handoff"})["data"])
 
 class PairingTests(unittest.TestCase):
+    def test_recording_quality_uses_only_active_bound_headset(self):
+        token = "a" * 64
+        session = object.__new__(d.Session)
+        session.peer = peer = dict(headsetToken=token)
+        session.bridge = bridge = object()
+        session.pending = False
+        session.pairing_was_revoked = Mock(return_value=False)
+        adb = Mock(return_value="B3110")
+        with patch("desk.bind", return_value=(token, "pico", adb)) as bind, patch(
+                "desk.recording_lock", return_value=nullcontext()) as lock, patch(
+                "desk.set_recording_resolution") as apply:
+            for bad_peer, bad_bridge in ((dict(peer), bridge), (peer, object())):
+                with self.assertRaises(d.ProtocolError):
+                    session.recording_quality(bad_peer, bad_bridge, "4K")
+            bind.assert_not_called()
+            self.assertEqual(session.recording_quality(peer, bridge, "4K"), {"quality": "4K"})
+            self.assertEqual(bind.call_args.args, (token,))
+            lock.assert_called_once_with(token)
+            session.pairing_was_revoked.return_value = True
+            self.assertTrue(bind.call_args.kwargs["cancelled"]())
+            with self.assertRaises(d.ProtocolError):
+                session.recording_quality(peer, bridge, "2K")
+            session.pairing_was_revoked.return_value = False
+            adb.return_value = "other"
+            with self.assertRaises(d.ProtocolError):
+                session.recording_quality(peer, bridge, "4K")
+            apply.assert_called_once_with(adb, "4K")
+
     def test_bound_legacy_profile_backfill_survives_restart_without_live_device(self):
         token = "a" * 64
         old = dict(headsetToken=token, host="192.168.1.2", token="b"*64)

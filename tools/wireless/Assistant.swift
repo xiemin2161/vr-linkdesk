@@ -149,7 +149,8 @@ struct Link: Decodable {
     }
     func companionConnected(_ status:DirectSession.Status?) -> Bool {
         guard let target = companionTarget(status) else { return false }
-        return companionRunning == true || (status?.online == true && status?.verifiedHeadsetToken == target)
+        return companionRunning == true || (status?.verifiedHeadsetToken == target &&
+            (status?.online == true || (usb && companionRunning == nil && status?.usbPairingVerified == true)))
     }
     var canConnect: Bool { wifiPairingRevoked != true && (usb ? live : enrolled && !endpoint.isEmpty) }
     var title: String {
@@ -1650,6 +1651,16 @@ private enum ConverterUpdate {
 }
 
 final class Model: ObservableObject {
+    static let headsetMedia = [(name:"截图", path:"DCIM/Screenshots"), (name:"录屏", path:"DCIM/ScreenRecording")]
+    fileprivate var fileDestination: (target:String, path:String)?
+    func showHeadsetMedia(_ path:String, target:String?) {
+        guard let target, target == link.target, ready, Self.headsetMedia.contains(where: { $0.path == path }) else {
+            toast("请先确认头显连接。",error:true)
+            return
+        }
+        fileDestination = (target, path)
+        navigate(.files)
+    }
     @Published private(set) var converterUpdateBusy = false
     @Published private var converterUpdate: LinkDeskUpdate?
     @Published private var converterVersionAtCheck: String?
@@ -4289,6 +4300,13 @@ private struct FileEntryHover: ViewModifier {
 }
 
 private struct FileBrowser: View {
+    private static let shortcuts: [(name:String, path:String)] = [
+        ("VR LinkDesk 文件夹", "Android/media/com.picoforge.linkdesk.companion/VR LinkDesk"),
+        ("相册", "DCIM")
+    ] + Model.headsetMedia + [
+        ("下载", "Download"), ("文档", "Documents"), ("图片", "Pictures"),
+        ("视频", "Movies"), ("音乐", "Music")
+    ]
     @AppStorage("fileGrid") private var grid = false
     @State private var revision = UUID()
     @State private var thumbnails: [Data:NSImage] = [:]
@@ -4409,7 +4427,14 @@ private struct FileBrowser: View {
     }
 
     private func restoreDirectory() {
-        guard model.rootRead == nil else { return }
+        guard !blocked else { return }
+        if let request = model.fileDestination {
+            model.fileDestination = nil
+            if request.target == target {
+                load(request.path, storage:"internal")
+                return
+            }
+        }
         guard let cached = model.directorySnapshot, cached.target == target,
               model.storages.contains(where: { $0.id == cached.storage }) else { load(""); return }
         storageID = cached.storage
@@ -4510,9 +4535,18 @@ private struct FileBrowser: View {
                 if moving != nil {
                     DeskAction("根目录",icon:"folder") { load("") }.disabled(path.isEmpty)
                 } else {
-                    DeskAction("VR LinkDesk 文件夹",icon:"tray") {
-                        load("Android/media/com.picoforge.linkdesk.companion/VR LinkDesk",storage:"internal")
+                    Menu {
+                        ForEach(Self.shortcuts, id: \.path) { entry in
+                            Button(entry.name) { load(entry.path, storage:"internal") }
+                        }
+                    } label: {
+                        Label("快捷入口",deskImage:"tray")
                     }
+                    .menuStyle(.borderlessButton).menuIndicator(.visible)
+                    .font(.system(size:13,weight:.medium)).fixedSize()
+                    .padding(.horizontal,10).frame(height:DeskControlStyle.height)
+                    .background(Color.secondary.opacity(0.10),in:RoundedRectangle(cornerRadius:7))
+                    .deskHover(radius:7).help("打开头显内部存储中的常用文件夹")
                     DeskAction("新建文件夹",icon:"folder.badge.plus") { folderName = ""; creating = true }.disabled(!loaded)
                     DeskAction("上传文件",icon:"arrow.up.circle",prominent:true) {
                         let panel = NSOpenPanel()
@@ -5602,7 +5636,7 @@ private struct Dashboard: View {
     }
 
     private func navigation(_ item: Page) -> some View {
-        Button { model.navigation = nil; page = item } label: {
+        Button { model.navigation = nil; model.fileDestination = nil; page = item } label: {
             HStack(spacing:13) {
                 Image(deskName:item.icon, side:22).frame(width:26)
                 Text(item.title).font(.system(size:17,weight:.medium))

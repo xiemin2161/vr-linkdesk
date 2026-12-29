@@ -901,6 +901,70 @@ class WirelessTests(unittest.TestCase):
         self.assertTrue(status["online"])
         self.assertFalse(status["autoEnabled"])
 
+    def test_unknown_process_uses_current_usb_receipt_but_not_sleeping_exception(self):
+        self.auto_workspace()
+        self.usb = True
+        self.model = "B3110"
+        with patch.object(wireless, "companion_running", return_value=None):
+            self.assertIs(self.run_mode("status", windows=True)["companionRunning"], True)
+            def missing(*args, failures):
+                failures.append("RECEIPT")
+                return 0
+            with patch.object(wireless, "pairing_status", side_effect=missing), patch.object(
+                    wireless, "companion_sleeping", return_value=True):
+                self.assertIsNone(self.run_mode("status", windows=True)["companionRunning"])
+
+    def test_unregistered_usb_does_not_guess_port_or_accept_missing_wifi_proof(self):
+        self.auto_workspace()
+        self.usb = True
+        self.model = "B3110"
+        self.wifi_setting = "1"
+        with patch.object(wireless, "companion_tls_port", return_value=""):
+            with self.assertRaisesRegex(RuntimeError, "加密调试端口"):
+                self.run_mode("connect", windows=True)
+        self.assertNotIn(("connect", ENDPOINT), self.commands)
+        self.tls_port = "33763"
+        self.network_target = IP + ":" + self.tls_port
+        with patch.object(wireless, "pairing_status", side_effect=[1, 0, 0]):
+            with self.assertRaises(RuntimeError):
+                self.run_mode("connect", windows=True)
+        self.assertIn(("connect", self.network_target), self.commands)
+        self.assertFalse(self.records)
+
+    def test_usb_pair_recovers_missing_registration_only_after_tls_verification(self):
+        self.auto_workspace()
+        self.usb = True
+        self.model = "B3110"
+        self.wifi_setting = "1"
+        self.tls_port = "33763"
+        self.network_target = IP + ":" + self.tls_port
+        self.assertFalse(self.records)
+        with patch.object(wireless, "pairing_status", return_value=0):
+            with self.assertRaises(RuntimeError):
+                self.run_mode("connect", windows=True)
+        self.assertFalse(self.records)
+        self.assertNotIn(("connect", self.network_target), self.commands)
+        self.assertIn("可以拔下 USB 线", self.run_mode("connect", windows=True))
+        self.assertIn(TOKEN, self.records)
+        self.assertNotIn(("connect", ENDPOINT), self.commands)
+        self.assertFalse(wireless.auto_state(TOKEN)["enabled"])
+        self.usb = False
+        self.assertTrue(self.run_mode("status", windows=True)["online"])
+
+    def test_usb_pair_can_read_assistant_port_before_registration(self):
+        self.auto_workspace()
+        self.usb = True
+        self.model = "B3110"
+        self.wifi_setting = "1"
+        self.network_target = IP + ":33763"
+        with patch.object(wireless, "companion_tls_port", return_value="33763"):
+            status = self.run_mode("status", windows=True)
+            self.assertEqual(status["endpoint"], self.network_target)
+            self.assertTrue(status["headsetWirelessReady"])
+            self.assertFalse(self.records)
+            self.run_mode("connect", windows=True)
+        self.assertIn(("connect", self.network_target), self.commands)
+
     def test_manual_connect_persists_tls_route_and_survives_usb_removal_without_prior_enrollment(self):
         self.auto_workspace()
         self.enrolled()

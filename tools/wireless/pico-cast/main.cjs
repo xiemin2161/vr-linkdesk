@@ -139,6 +139,7 @@ app.whenReady().then(() => {
   let recordingWork;
   let askingToClose = false;
   let recordingStarted = 0;
+  let originalAllowed = false;
   let drain;
   let captureNotice = '';
   let captureError = false;
@@ -197,7 +198,7 @@ app.whenReady().then(() => {
     notice.webContents.send('linkdesk-cast-state', message);
     controls.send('linkdesk-cast-state', {
       videoLive: carriedVideo && !askingToClose, shooting, recording: Boolean(media.recording),
-      stopping: recordingBusy || askingToClose,
+      stopping: recordingBusy || askingToClose, originalAllowed,
       retry: covering && !attemptInProgress && !media.recording && !askingToClose
     });
     fit();
@@ -242,7 +243,8 @@ app.whenReady().then(() => {
       try {
         const result = await media.end();
         send('recording-saved');
-        reportCapture(result.interrupted ? '投屏已中断，已保存可播放的录屏片段。' : '录屏已保存到本机。');
+        reportCapture(result.resolutionChanged ? '投屏分辨率下降，已保存降档前的录屏片段。' :
+          result.interrupted ? '投屏已中断，已保存可播放的录屏片段。' : '录屏已保存到本机。');
       } catch {
         send('recording-failed');
         reportCapture('录屏保存失败，请检查投屏与本机存储空间。', true);
@@ -255,26 +257,28 @@ app.whenReady().then(() => {
     })();
     return recordingWork;
   }
-  async function record() {
+  async function record(quality) {
     if (quitting || recordingBusy || askingToClose) return;
     if (media.recording) {
+      if (quality) return;
       await recordingWork?.catch(() => {});
       await stopRecording();
       return;
     }
-    if (!carriedVideo) return;
+    if (!carriedVideo || !quality || (quality === 'original' && !originalAllowed)) return;
     recordingBusy = true;
     send('media-busy');
     refreshNotice();
     recordingWork = (async () => {
       try {
-        await media.begin();
+        await media.begin(quality);
         send('recording-started');
         recordingStarted = Date.now();
-      } catch {
+      } catch (error) {
         send('recording-failed');
         if (!shooting) send('media-idle');
-        reportCapture('无法开始录屏，请确认投屏画面正在播放。', true);
+        reportCapture(error.code === 'SOURCE_RESOLUTION' ? '当前投屏分辨率不足 ' + quality.toUpperCase() + '，请选择可用画质。' :
+          '无法开始录屏，请确认投屏画面正在播放。', true);
       } finally {
         recordingBusy = false;
         recordingWork = undefined;
@@ -325,6 +329,7 @@ app.whenReady().then(() => {
       screenshotWork = shoot().finally(() => { screenshotWork = undefined; });
     }
     if (value === 'record') void record();
+    if (['record:4k', 'record:2k', 'record:original'].includes(value)) void record(value.slice(7));
     if (value === 'close') requestClose();
   });
   let attemptInProgress = false;
@@ -402,6 +407,7 @@ app.whenReady().then(() => {
     covering = true;
     pressed = false;
     carriedVideo = false;
+    originalAllowed = false;
     sessionPlayed = false;
     lastCount = 0;
     attemptInProgress = true;
@@ -524,6 +530,12 @@ app.whenReady().then(() => {
         })()` }]);
       if (window.isDestroyed() || askingToClose || quitting) return;
       if (observation?.video) {
+        const [width, height] = observation.video;
+        const allowOriginal = width < 2560 || height < 1440;
+        if (originalAllowed !== allowOriginal) {
+          originalAllowed = allowOriginal;
+          refreshNotice();
+        }
         if (pressed) sessionPlayed = true;
         const frameCount = observation.video[3];
         if (frameCount !== lastCount || covering) {

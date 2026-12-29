@@ -196,6 +196,7 @@ class Bridge:
         self.work_gate = UpdateGate()
         self.headset_log_sink = None
         self.disconnect_action = None
+        self.recording_quality_action = None
         self.revoke_action = None
         self.revocation_check = None
         self.revoked = False
@@ -244,6 +245,19 @@ class Bridge:
                 server.close_connections()
                 server.server_close()
                 thread.join()
+
+    def recording_quality(self, server, document):
+        if set(document) != {"quality"} or document["quality"] not in ("2K", "4K"):
+            raise ProtocolError(400, "请选择 2K 或 4K。")
+        if not self.work_gate.enter():
+            raise ProtocolError(409, "电脑正在准备更新，请稍后重试。")
+        try:
+            with self.disconnect_lock:
+                if self.server is not server or self.is_revoked() or not self.recording_quality_action:
+                    raise ProtocolError(403, "请重新确认配对。")
+                return self.recording_quality_action(document["quality"])
+        finally:
+            self.work_gate.leave()
 
     def disconnect_wifi(self, server):
         if not self.work_gate.enter():
@@ -672,6 +686,9 @@ class Handler(BaseHTTPRequestHandler):
                 raise ProtocolError(401, "头显已撤销本机配对。")
             if self.command == "POST" and self.path == "/v1/poll":
                 self.poll()
+                return
+            if self.command == "POST" and self.path == "/v1/recording-quality":
+                self.respond(200, self.bridge.recording_quality(self.server, self.read_json(128)))
                 return
             if self.command == "POST" and self.path == "/v1/disconnect-wifi":
                 self.disconnect_wifi()

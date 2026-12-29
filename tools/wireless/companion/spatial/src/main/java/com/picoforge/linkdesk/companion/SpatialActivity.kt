@@ -33,6 +33,7 @@ class SpatialActivity : SpatialLaunchActivity() {
     override fun onBackPressed() {
         when {
             panel.confirming -> panel.cancelConfirmation()
+            panel.qualityOpen -> panel.closeQuality()
             panel.confirmClose -> panel.finishClose(false)
             panel.fullUpdatePrompt != null -> panel.finishFullUpdate(false)
             panel.migrationOpen -> panel.closeMigration()
@@ -396,6 +397,66 @@ class SpatialApplication : Application() {
             else -> "暂时无法连接，请重试。"
         })
         refresh()
+    }
+
+    internal var qualityOpen by mutableStateOf(false)
+        private set
+    internal var changingQuality by mutableStateOf(false)
+        private set
+    private var qualityPeer: Pairing? = null
+
+    internal fun openQuality() {
+        if (changingQuality) return
+        qualityPeer = Pairing.current(this)
+        if (qualityPeer == null) {
+            showNotice("请先与电脑配对，并保持助手和调试连接。")
+            return
+        }
+        qualityOpen = true
+    }
+
+    internal fun closeQuality() {
+        qualityOpen = false
+        qualityPeer = null
+    }
+
+    internal fun applyQuality(quality: String) {
+        val peer = qualityPeer ?: return
+        if (changingQuality || !qualityOpen) return
+        closeQuality()
+        val network = connectivity.activeNetwork?.takeIf(::isWifi)
+            ?: connectivity.allNetworks.firstOrNull(::isWifi)
+        if (network == null || !peer.isBound(this)) {
+            showNotice("请检查与已配对电脑的 Wi-Fi 连接。")
+            return
+        }
+        changingQuality = true
+        showNotice("正在切换内录画质，请稍候。")
+        Thread({
+            val message = runCatching {
+                check(peer.isBound(this))
+                val pinned = PinnedConnection(peer, network)
+                val response = pinned.post("/v1/recording-quality", JSONObject().put("quality", quality), 4000, 60000)
+                try {
+                    when (response.responseCode) {
+                        200 -> {
+                            check(TransferSession.readJson(response).optString("quality") == quality)
+                            "已核验 ${quality} 内录设置。头显重启后需重新设置。"
+                        }
+                        404 -> "请将电脑端更新到 0.107.0 或更高版本。"
+                        422 -> "当前仅支持 PICO Space Pro。"
+                        403, 401 -> "电脑未确认配对，请检查助手连接。"
+                        else -> "未确认切换结果，请检查电脑的 USB 或 Wi-Fi 调试连接。"
+                    }
+                } finally {
+                    pinned.finish(response)
+                }
+            }.getOrDefault("未收到电脑确认，请检查两端助手连接。")
+            handler.post {
+                changingQuality = false
+                showNotice(if (peer.isBound(this)) message else "配对已变化，请重新检查内录画质。")
+            }
+        }, "linkdesk-recording-quality").start()
     }
 
     internal fun disconnectWifi(peer: Pairing) {

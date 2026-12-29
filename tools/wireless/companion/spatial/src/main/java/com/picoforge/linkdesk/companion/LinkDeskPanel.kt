@@ -104,7 +104,7 @@ internal fun LinkDeskPanel(
             if (!flow.ready || confirmation != null) app.finishClose(false)
         }
         val fullUpdate = app.fullUpdatePrompt
-        val blocked = confirmClose || confirmation != null || app.helpOpen || fullUpdate != null
+        val blocked = app.qualityOpen || confirmClose || confirmation != null || app.helpOpen || fullUpdate != null
         CompositionLocalProvider(LocalBlocked provides blocked) {
             Box(Modifier.fillMaxSize().then(if (blocked) Modifier.clearAndSetSemantics {} else Modifier)) {
                 if (app.migrationOpen) PairingSelection(app)
@@ -175,6 +175,20 @@ internal fun LinkDeskPanel(
                     HomeRule()
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        DeviceGlyph(R.drawable.line_recording)
+                        Label("头显内录画质", 15)
+                        HelpButton("头显内录画质") {
+                            app.explain("头显内录画质", "请在已配对的电脑打开 VR LinkDesk，保持助手直连和 USB 或 Wi-Fi 调试连接。切换后请用头显系统录屏。4K 录制前先退出投屏和串流，避免系统降低画质。重启头显后需重新设置。")
+                        }
+                        Spacer(Modifier.weight(1f))
+                        Box(Modifier.size(142.dp, 46.dp)) {
+                            ActionButton(if (app.changingQuality) "切换中…" else "切换画质",
+                                enabled = !app.changingQuality, action = app::openQuality)
+                        }
+                    }
+                    HomeRule()
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         DeviceGlyph(R.drawable.line_folder)
                         Label("VR LinkDesk 文件夹", 15)
                         HelpButton("VR LinkDesk 文件夹") { app.explain("VR LinkDesk 文件夹", WirelessSettings.FILE_HINT) }
@@ -211,6 +225,21 @@ internal fun LinkDeskPanel(
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Box(Modifier.weight(1f)) { ActionButton("取消") { app.finishFullUpdate(false) } }
                     Box(Modifier.weight(1f)) { ActionButton("下载完整包") { app.finishFullUpdate(true) } }
+                }
+            }
+        } else if (app.qualityOpen) PanelDialog(278) {
+            Column(Modifier.fillMaxSize().padding(22.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Section("头显内录画质", R.drawable.line_recording, compact = true)
+                Rule()
+                Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+                    Label("2K   2560 × 1440        4K   3840 × 2160", 15, weight = FontWeight.Medium)
+                    Spacer(Modifier.height(10.dp))
+                    Label("请先停止录屏、投屏和串流，保持电脑连接。选择后立即切换，系统界面可能短暂重启。头显重启后需重新设置。", 15, Secondary)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Box(Modifier.weight(1f)) { ActionButton("取消", action = app::closeQuality) }
+                    Box(Modifier.weight(1f)) { ActionButton("切换 2K") { app.applyQuality("2K") } }
+                    Box(Modifier.weight(1f)) { ActionButton("切换 4K") { app.applyQuality("4K") } }
                 }
             }
         } else if (app.helpOpen) PanelDialog(306) { AssistantGuide(app, app::closeHelp) }

@@ -659,6 +659,12 @@ struct CaptureSection: View {
                     let folder = CaptureFile.folder
                     try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
                     try image.write(to:folder.appendingPathComponent(UUID().uuidString).appendingPathExtension(image.first == 255 ? "jpg":"png"),options:.withoutOverwriting)
+                } else if args.first == "recording" {
+                    struct Reply: Decodable { let ok:Bool; let path:String? }
+                    let reply = try JSONDecoder().decode(Reply.self,from:data)
+                    guard reply.ok, args[3] != "start" || !(reply.path ?? "").isEmpty else {
+                        throw NSError(domain:"PICO", code:1, userInfo:[NSLocalizedDescriptionKey:"录制未能完成，请检查头显连接。"])
+                    }
                 }
                 DispatchQueue.main.async { completion(true) }
             } catch {
@@ -676,7 +682,7 @@ struct CaptureSection: View {
         }
     }
 
-    private func record() {
+    private func record(quality:String? = nil) {
         guard let target, target == model.link.target, model.ready, !state.cleaning else { return }
         if let session = state.session {
             guard state.owner == target, !state.stopping else { return }
@@ -688,35 +694,71 @@ struct CaptureSection: View {
             let id = UUID().uuidString.lowercased().replacingOccurrences(of:"-",with:"")
             state.session = id
             state.owner = target
-            perform(["recording",target,id,"start"]) { ok in
+            model.toast("正在启动头显" + (quality.map { " " + $0 + " " } ?? "") + "录制，最长 3 分钟。",info:true)
+            perform(["recording",target,id,"start"] + (quality.map { [$0] } ?? [])) { ok in
                 state.session = nil
                 state.owner = nil
                 state.stopping = false
-                if ok { reload(); model.toast("录制已保存到本机") }
+                reload()
+                if ok { model.toast("录制已保存到本机") }
             }
         }
     }
 
     var body: some View {
         VStack(alignment:.leading,spacing:14) {
+            Label("截图、录屏与投屏",deskImage:"video").font(.title3.bold()).foregroundStyle(.primary)
             HStack(spacing:DeskControlStyle.actionGap) {
-                Label("截图、录屏与投屏",deskImage:"video").font(.title3.bold()).foregroundStyle(.primary)
-                Spacer(minLength:4)
                 Group {
                     DeskAction(state.shooting ? "截图中…" : "一键截图",icon:"camera",prominent:true,action:shoot)
                         .disabled(state.shooting)
-                    DeskAction(state.stopping ? "保存中…" : state.session == nil ? "一键录制" : "停止录制",
-                               icon:state.session == nil ? "record.circle" : "stop.fill",
-                               role:state.session == nil ? nil : .destructive, action:record)
-                        .disabled(state.stopping || (state.session != nil && state.owner != target))
-                        .help("每次最多录制 3 分钟")
+                    if state.session == nil {
+                        Menu {
+                            let modelName = model.link.deviceIdentity?["model"] ?? model.link.model
+                            if ["B3110","PICO Space Pro"].contains(modelName) || model.link.vendor == "quest" {
+                                Button("4K（3840×2160）") { record(quality:"4K") }
+                                Button("2K（2560×1440）") { record(quality:"2K") }
+                                if model.link.vendor != "quest" {
+                                    Divider()
+                                    Text("切换前请停止录屏、投屏和串流")
+                                    Text("可能短暂重启头显系统界面")
+                                }
+                            } else {
+                                Button("系统默认") { record() }
+                            }
+                        } label: {
+                            Label("一键录制",deskImage:"record.circle")
+                        }
+                        .menuStyle(.borderlessButton).menuIndicator(.visible)
+                        .font(.system(size:13,weight:.medium)).fixedSize()
+                        .padding(.horizontal,10).frame(height:DeskControlStyle.height)
+                        .background(Color.secondary.opacity(0.10),in:RoundedRectangle(cornerRadius:7))
+                        .deskHover(radius:7)
+                        .help("每次最多录制 3 分钟，切换前请停止录屏、投屏和串流，可能短暂重启头显系统界面")
+                    } else {
+                        DeskAction(state.stopping ? "保存中…" : "停止录制",icon:"stop.fill",role:.destructive) { record() }
+                            .disabled(state.stopping || state.owner != target)
+                    }
                 }.disabled(state.cleaning || target == nil || !model.ready || target != model.link.target)
-                DeskAction("查看全部",icon:"folder") {
+                DeskAction("查看本机",icon:"folder") {
                     do {
                         try FileManager.default.createDirectory(at:CaptureFile.folder,withIntermediateDirectories:true)
                         if !NSWorkspace.shared.open(CaptureFile.folder) { model.toast("无法打开历史文件夹",error:true) }
                     } catch { model.toast(error.localizedDescription,error:true) }
                 }.help("打开本机截图与录屏文件夹")
+                Menu {
+                    ForEach(Model.headsetMedia, id: \.path) { entry in
+                        Button(entry.name) { model.showHeadsetMedia(entry.path, target:target) }
+                    }
+                } label: {
+                    Label("查看头显",deskImage:"vision.pro")
+                }
+                .menuStyle(.borderlessButton).menuIndicator(.visible)
+                .font(.system(size:13,weight:.medium)).fixedSize()
+                .padding(.horizontal,10).frame(height:DeskControlStyle.height)
+                .background(Color.secondary.opacity(0.10),in:RoundedRectangle(cornerRadius:7))
+                .deskHover(radius:7).help("在文件管理中查看头显截图或录屏")
+                .disabled(!model.ready || target == nil || target != model.link.target)
                 DeskAction("实时画面",icon:"video") {
                     let link = model.link
                     let primary = PicoCastAddress.verified(link)

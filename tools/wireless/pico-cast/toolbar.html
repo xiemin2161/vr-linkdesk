@@ -6,7 +6,13 @@
 <link rel="stylesheet" href="toolbar.css">
 <div class="controls">
   <button id="shoot" class="primary" disabled>截图</button>
-  <button id="record" disabled>开始录制</button>
+  <select id="record-quality" aria-label="开始录制" disabled>
+    <option value="" disabled selected>开始录制</option>
+    <option value="4k">4K（3840×2160）</option>
+    <option value="2k">2K（2560×1440）</option>
+    <option value="original" hidden>原始画质</option>
+  </select>
+  <button id="record" hidden disabled>停止录制</button>
   <span class="spacer"></span>
   <button id="retry" disabled>重试</button>
   <button id="close">退出</button>
