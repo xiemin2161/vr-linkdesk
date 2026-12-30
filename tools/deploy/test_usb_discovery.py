@@ -194,6 +194,40 @@ class UsbDiscoveryTests(unittest.TestCase):
     def ambiguous(*args):
         raise subprocess.CalledProcessError(1, args, stderr=b"more than one USB device")
 
+    def test_windows_incomplete_snapshot_requires_independent_usb_proof(self):
+        rows = [["phone", "device", "transport_id:7"], [DEVICE, "device", "transport_id:9"],
+                ["192.0.2.1:5555", "device", "transport_id:10"]]
+
+        def read(target, command, server):
+            if target == "phone":
+                return "Pixel 8\nGoogle\nGoogle\nphone\nEND"
+            return f"B3110\nPICO\nPICO\n{DEVICE}\nEND"
+
+        with ExitStack() as stack:
+            for name, value in (("windows", True), ("via", self.ambiguous), ("shell", read)):
+                stack.enter_context(patch.object(wireless, name, value))
+            snapshot = stack.enter_context(patch.object(wireless, "_adb_snapshot"))
+            present = stack.enter_context(patch.object(wireless, "_present_usb_serials", return_value={DEVICE}))
+            fresh = stack.enter_context(patch.object(wireless, "server_devices", return_value=rows))
+            stack.enter_context(patch.object(wireless, "paired_peer", return_value=None))
+            snapshot.return_value = self.proto("192.0.2.1:5555", 10, "SOCKET")
+            usb, hint = wireless.select_usb({5037: rows}, False)
+            self.assertEqual((usb[1], usb[3], hint), (DEVICE, "B3110", ""))
+            fresh.return_value = rows[:-1]
+            with self.assertRaises(RuntimeError):
+                wireless.usb_candidates(5037, rows)
+            fresh.return_value = rows
+            present.return_value = set()
+            with self.assertRaises(RuntimeError):
+                wireless.usb_candidates(5037, rows)
+            present.return_value = {DEVICE}
+            for payload in (self.proto(DEVICE, 9, "SOCKET"), self.proto(DEVICE, 8),
+                            self.proto(DEVICE, 9).replace(b"DEVICE", b"OFFLINE"),
+                            self.proto("different", 9)):
+                snapshot.return_value = payload
+                with self.subTest(payload=payload), self.assertRaises(RuntimeError):
+                    wireless.usb_candidates(5037, rows)
+
     def test_windows_missing_marker_recovered_on_original_server(self):
         for failure in (self.ambiguous, lambda *_: "", lambda *_: (_ for _ in ()).throw(
                 subprocess.TimeoutExpired("adb", 12))):

@@ -667,6 +667,7 @@ def _transport_types(server, rows, *, fallback=False, multiple_usb=False):
     if server is None:
         if any(os.environ.get(name) for name in ("ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_ADDRESS",
                                                  "ANDROID_ADB_SERVER_PORT")):
+            _usb_note("调试服务地址已重定向，无法核对同一服务快照")
             return {}
         server = 5037
     ids = {}
@@ -690,6 +691,8 @@ def _transport_types(server, rows, *, fallback=False, multiple_usb=False):
         return {}
     result = {}
     seen = set()
+    blocked = set()
+    by_id = {tid: name for name, tid in ids.items()}
     for block in re.findall(r"(?m)^device \{\r?\n(.*?)^\}", raw.decode(errors="replace"), re.S):
         pairs = re.findall(r"(?m)^\s*(serial|connection_type|transport_id|state): ([^\r\n]+)", block)
         fields = dict(pairs)
@@ -700,6 +703,13 @@ def _transport_types(server, rows, *, fallback=False, multiple_usb=False):
         if not re.fullmatch(r'"[^"\\]+"', serial):
             continue
         serial = serial[1:-1]
+        owner = by_id.get(fields.get("transport_id"))
+        if owner and owner != serial:
+            blocked.add(owner)
+        if serial in ids and (fields.get("connection_type") == "SOCKET"
+                              or fields.get("state") not in (None, "DEVICE")
+                              or fields.get("transport_id") not in (None, ids[serial])):
+            blocked.add(serial)
         # ADB may retain a previous generation after a replug. Match only
         # active candidates; a duplicate live serial remains ambiguous.
         if serial not in ids or fields.get("state") == "OFFLINE":
@@ -711,6 +721,12 @@ def _transport_types(server, rows, *, fallback=False, multiple_usb=False):
         if (ids[serial] == fields.get("transport_id") and fields.get("state") == "DEVICE"
                 and fields.get("connection_type") in ("USB", "SOCKET")):
             result[serial] = fields["connection_type"]
+    if windows and fallback and len(ids) >= 2 and not result:
+        # An incomplete snapshot cannot prove USB. Never override conflicting records.
+        eligible = {name: tid for name, tid in ids.items() if name not in blocked}
+        _usb_note(f"快照未匹配当前传输；可逐台核验 {len(eligible)} 冲突 {len(blocked)}")
+        if eligible:
+            return _probe_unmarked(server, eligible, rows, multiple_usb=False)
     return result
 
 
