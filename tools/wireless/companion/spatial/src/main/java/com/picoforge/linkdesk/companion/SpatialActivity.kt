@@ -35,7 +35,7 @@ class SpatialActivity : SpatialLaunchActivity() {
             panel.confirming -> panel.cancelConfirmation()
             panel.qualityOpen -> panel.closeQuality()
             panel.confirmClose -> panel.finishClose(false)
-            panel.fullUpdatePrompt != null -> panel.finishFullUpdate(false)
+            panel.updatePrompt != null -> panel.finishUpdate(null)
             panel.migrationOpen -> panel.closeMigration()
             panel.editing != null -> panel.cancelName()
             panel.helpOpen -> panel.closeHelp()
@@ -128,18 +128,18 @@ class SpatialApplication : Application() {
     internal var updateState by mutableStateOf(UpdateState(false, false, false, 0L, -1f, "检查更新"))
         private set
 
-    internal var fullUpdatePrompt by mutableStateOf<Pair<String, Runnable>?>(null)
+    internal data class UpdatePrompt(val message: String, val full: Runnable)
+    internal var updatePrompt by mutableStateOf<UpdatePrompt?>(null)
         private set
 
-    internal fun finishFullUpdate(approved: Boolean) {
-        val prompt = fullUpdatePrompt
-        fullUpdatePrompt = null
-        if (approved) prompt?.second?.run()
+    internal fun finishUpdate(action: Runnable?) {
+        updatePrompt = null
+        action?.run()
     }
 
     private val updateObserver = object : UpdateAction.Observer {
-        override fun confirmFull(message: String, confirm: Runnable) {
-            fullUpdatePrompt = message to confirm
+        override fun confirmFullUpdate(message: String, full: Runnable) {
+            updatePrompt = UpdatePrompt(message, full)
         }
 
         override fun changed() {
@@ -160,7 +160,7 @@ class SpatialApplication : Application() {
     }
 
     internal fun detachUpdate() {
-        fullUpdatePrompt = null
+        updatePrompt = null
         update.detach(updateObserver)
     }
 

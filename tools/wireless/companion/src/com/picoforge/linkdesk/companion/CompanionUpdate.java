@@ -10,7 +10,11 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.Locale;
+import java.util.TreeMap;
 import java.util.concurrent.*;
 import java.util.function.LongConsumer;
 import org.json.JSONArray;
@@ -18,12 +22,13 @@ import org.json.JSONObject;
 
 public final class CompanionUpdate {
     private static final String REPO = "xiemin2161/vr-linkdesk";
-    private static final String API = "https://api.github.com/repos/" + REPO + "/releases/latest";
+    private static final String API = "https://api.github.com/repos/" + REPO + "/releases";
+    private static final int PAGE_SIZE = 100;
     private static final String RELEASE = "https://github.com/" + REPO + "/releases/";
     private static final long MAX_PACKAGE = 256L * 1024 * 1024;
     private static final long CHECK_CACHE_NS = 30_000_000_000L;
     private static String cachedInstalled;
-    private static CompanionUpdate cachedUpdate;
+    private static Plan cachedUpdate;
     private static long cachedAt;
     public final String version;
     private final String url, digest;
@@ -59,13 +64,146 @@ public final class CompanionUpdate {
 
     static final class NoHeadsetPackage extends IOException {}
 
+    static final class Plan {
+        final String installedVersion, latestVersion, blockedVersion;
+        final List<CompanionUpdate> steps;
+        final CompanionUpdate latest;
+
+        Plan(String installedVersion, String latestVersion, String blockedVersion,
+             List<CompanionUpdate> steps, CompanionUpdate latest) {
+            this.installedVersion = installedVersion;
+            this.latestVersion = latestVersion;
+            this.blockedVersion = blockedVersion;
+            this.steps = Collections.unmodifiableList(new ArrayList<>(steps));
+            this.latest = latest;
+        }
+
+        boolean incrementalReady() {
+            return blockedVersion == null && !steps.isEmpty();
+        }
+        boolean fullReady() { return latest != null; }
+
+        long downloadSize(boolean full) {
+            if (full) return latest.size;
+            long total = 0;
+            for (CompanionUpdate step : steps) total += step.delta.size;
+            return total;
+        }
+
+        File download(Context context, boolean full, LongConsumer progress) throws Exception {
+            if (!installedVersion.equals(current(context)) || (full ? !fullReady() : !incrementalReady())) {
+                throw new IOException();
+            }
+            File folder = new File(context.getCacheDir(), "updates");
+            Files.createDirectories(folder.toPath());
+            File apk = new File(folder, "LinkDesk.apk");
+            if (latest.matches(apk)) {
+                latest.validateApk(context, apk);
+                progress.accept(downloadSize(full));
+                return apk;
+            }
+            Files.deleteIfExists(apk.toPath());
+            if (!full) {
+                return rebuildChain(new File(context.getApplicationInfo().sourceDir), folder, apk,
+                        (patch, report) -> patch.fetch(folder, report),
+                        (step, candidate) -> step.validateApk(context, candidate), progress);
+            }
+            File candidate = latest.fetch(folder, progress);
+            try {
+                latest.validateApk(context, candidate);
+                Files.move(candidate.toPath(), apk.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                return apk;
+            } finally {
+                candidate.delete();
+            }
+        }
+
+        // Each stage is privately rebuilt and verified before it can serve as the next base.
+        File rebuildChain(File base, File folder, File apk, PatchSource source,
+                          ArchiveValidator validator, LongConsumer progress) throws Exception {
+            if (!incrementalReady()) throw new IOException();
+            File staging = Files.createTempDirectory(folder.toPath(), "chain-").toFile();
+            File previous = base, candidate = null;
+            long completed = 0;
+            try {
+                for (CompanionUpdate step : steps) {
+                    long offset = completed;
+                    File patch = source.fetch(step.delta, bytes -> progress.accept(offset + bytes));
+                    try {
+                        if (!step.delta.matches(patch)) throw new IOException();
+                        candidate = File.createTempFile("rebuilt-", ".apk", staging);
+                        ApkDelta.apply(previous, patch, candidate, step.size);
+                        if (!step.matches(candidate)) throw new IOException();
+                        validator.verify(step, candidate);
+                    } finally {
+                        patch.delete();
+                    }
+                    if (previous != base) Files.deleteIfExists(previous.toPath());
+                    previous = candidate;
+                    candidate = null;
+                    completed += step.delta.size;
+                    progress.accept(completed);
+                }
+                Files.move(previous.toPath(), apk.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                return apk;
+            } finally {
+                if (candidate != null) candidate.delete();
+                if (previous != base) previous.delete();
+                staging.delete();
+            }
+        }
+    }
+
+    interface PatchSource {
+        File fetch(CompanionUpdate patch, LongConsumer progress) throws Exception;
+    }
+
+    interface ArchiveValidator {
+        void verify(CompanionUpdate step, File archive) throws Exception;
+    }
+
+    static Plan select(JSONArray releases, String installed) throws Exception {
+        int installedCode = code(installed);
+        TreeMap<Integer, JSONObject> ordered = new TreeMap<>();
+        for (int i = 0; i < releases.length(); i++) {
+            JSONObject release = releases.getJSONObject(i);
+            if (release.getBoolean("draft") || release.getBoolean("prerelease")) continue;
+            String tag = release.getString("tag_name");
+            if (!tag.startsWith("v")) continue;
+            int value;
+            try { value = code(tag.substring(1)); }
+            catch (IOException unsupportedTag) { continue; }
+            if (ordered.put(value, release) != null) throw new IOException();
+        }
+        if (ordered.isEmpty() || ordered.lastKey() <= installedCode) return null;
+        String previous = installed, blockedVersion = null;
+        List<CompanionUpdate> steps = new ArrayList<>();
+        CompanionUpdate latest = null;
+        for (JSONObject release : ordered.tailMap(installedCode, false).values()) {
+            String version = release.getString("tag_name").substring(1);
+            CompanionUpdate step = null;
+            try { step = select(release, previous); }
+            catch (IOException | org.json.JSONException unavailable) { /* Invalid or missing asset blocks the chain. */ }
+            if (step == null || step.delta == null) {
+                if (blockedVersion == null) blockedVersion = version;
+            } else if (blockedVersion == null) steps.add(step);
+            previous = version;
+            latest = step;
+        }
+        return new Plan(installed, previous, blockedVersion, steps, latest);
+    }
+
+    private static String fullName(String version) {
+        return "VR-LinkDesk-PICO-arm64-" + version + ".apk";
+    }
+
     static CompanionUpdate select(JSONObject release, String installed) throws Exception {
         if (release.getBoolean("draft") || release.getBoolean("prerelease")) return null;
         String tag = release.getString("tag_name");
         if (!tag.startsWith("v")) throw new IOException();
         String version = tag.substring(1);
         if (code(version) <= code(installed)) return null;
-        String name = "VR-LinkDesk-PICO-arm64-" + version + ".apk";
+        String name = fullName(version);
         CompanionUpdate full = asset(release, version, name);
         if (full == null) throw new NoHeadsetPackage();
         String patch = "VR-LinkDesk-PICO-arm64-from-" + installed + "-to-" + version + "-Delta.zip";
@@ -82,19 +220,20 @@ public final class CompanionUpdate {
     private static CompanionUpdate asset(JSONObject release, String version, String name) throws Exception {
         String url = "https://github.com/" + REPO + "/releases/download/v" + version + "/" + name;
         JSONArray assets = release.getJSONArray("assets");
+        CompanionUpdate result = null;
         for (int i = 0; i < assets.length(); i++) {
             JSONObject asset = assets.getJSONObject(i);
             if (!name.equals(asset.getString("name"))) continue;
+            if (result != null) throw new IOException();
             long size = asset.getLong("size");
             String hash = asset.getString("digest");
             if (!url.equals(asset.getString("browser_download_url")) || size <= 0 || size > MAX_PACKAGE
                     || !hash.matches("sha256:[a-fA-F0-9]{64}")) throw new IOException();
-            CompanionUpdate result = new CompanionUpdate(version, url, hash.substring(7), size);
+            result = new CompanionUpdate(version, url, hash.substring(7), size);
             long id = asset.optLong("id", 0);
             if (id > 0) result.apiAssetUrl = "https://api.github.com/repos/" + REPO + "/releases/assets/" + id;
-            return result;
         }
-        return null;
+        return result;
     }
 
     static ReleaseHttp.Response connect(String location, boolean release, String range) throws IOException {
@@ -189,7 +328,7 @@ public final class CompanionUpdate {
         }
     }
 
-    private static CompanionUpdate fallback(String installed) throws IOException {
+    private static Plan fallback(String installed) throws IOException {
         String version;
         URL latest = new URL(RELEASE + "latest");
         try (ReleaseHttp.Response response = ReleaseHttp.open(latest, true, null, false)) {
@@ -198,28 +337,35 @@ public final class CompanionUpdate {
         }
         if (code(version) <= code(installed)) return null;
         String manifest = readText(RELEASE + "download/v" + version + "/SHA256SUMS.txt", true, 65536);
-        CompanionUpdate full = fallbackAsset(manifest, version, "VR-LinkDesk-PICO-arm64-" + version + ".apk");
+        CompanionUpdate full = fallbackAsset(manifest, version, fullName(version));
         if (full == null) throw new NoHeadsetPackage();
-        try {
-            CompanionUpdate patch = fallbackAsset(manifest, version,
-                    "VR-LinkDesk-PICO-arm64-from-" + installed + "-to-" + version + "-Delta.zip");
-            if (patch != null && patch.size < full.size) full.delta = patch;
-        } catch (IOException invalidDelta) { /* full package can still be offered for explicit consent */ }
-        return full;
+        // The latest redirect cannot establish which official release immediately follows the installed version.
+        return new Plan(installed, version, version, Collections.emptyList(), full);
     }
 
-    public static synchronized CompanionUpdate check(Context context) throws Exception {
+    private static JSONArray releases() throws Exception {
+        JSONArray releases = new JSONArray();
+        for (int page = 1; page <= 100; page++) {
+            JSONArray batch = new JSONArray(readText(API + "?per_page=" + PAGE_SIZE + "&page=" + page, false, 8388608));
+            if (batch.length() > PAGE_SIZE) throw new org.json.JSONException("Invalid release page");
+            for (int i = 0; i < batch.length(); i++) releases.put(batch.getJSONObject(i));
+            if (batch.length() < PAGE_SIZE) return releases;
+        }
+        throw new org.json.JSONException("Incomplete release history");
+    }
+
+    public static synchronized Plan check(Context context) throws Exception {
         String installed = current(context);
         if (installed.equals(cachedInstalled) && System.nanoTime() - cachedAt < CHECK_CACHE_NS) return cachedUpdate;
-        String metadata;
+        JSONArray metadata;
         try {
-            metadata = readText(API, false, 2097152);
+            metadata = releases();
         } catch (IOException unavailable) {
             if (Thread.currentThread().isInterrupted()) throw unavailable;
             metadata = null;
         }
         // Never replace a rejected API identity or digest with alternate metadata.
-        CompanionUpdate result = metadata == null ? fallback(installed) : select(new JSONObject(metadata), installed);
+        Plan result = metadata == null ? fallback(installed) : select(metadata, installed);
         cachedInstalled = installed;
         cachedUpdate = result;
         cachedAt = System.nanoTime();
@@ -235,36 +381,6 @@ public final class CompanionUpdate {
 
     long size() {
         return size;
-    }
-
-    File download(Context context, boolean full, LongConsumer progress) throws Exception {
-        CompanionUpdate transfer = full ? this : delta;
-        if (transfer == null) throw new IOException();
-        File folder = new File(context.getCacheDir(), "updates");
-        Files.createDirectories(folder.toPath());
-        File apk = new File(folder, "LinkDesk.apk");
-        if (matches(apk)) {
-            validateApk(context, apk);
-            progress.accept(transfer.size);
-            return apk;
-        }
-
-        Files.deleteIfExists(apk.toPath());
-        File partial = transfer.fetch(folder, progress);
-        File candidate = partial;
-        try {
-            if (!full) {
-                candidate = File.createTempFile("release-rebuilt-", ".apk", folder);
-                ApkDelta.apply(new File(context.getApplicationInfo().sourceDir), partial, candidate, size);
-                if (!matches(candidate)) throw new IOException();
-            }
-            validateApk(context, candidate);
-            Files.move(candidate.toPath(), apk.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            return apk;
-        } finally {
-            candidate.delete();
-            if (!full) partial.delete();
-        }
     }
 
     private File fetch(File folder, LongConsumer progress) throws Exception {

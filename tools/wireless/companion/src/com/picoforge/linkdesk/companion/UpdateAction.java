@@ -18,12 +18,12 @@ final class UpdateAction {
         void changed();
         void notice(String message);
         void install();
-        void confirmFull(String message, Runnable confirm);
+        void confirmFullUpdate(String message, Runnable full);
     }
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Set<Observer> observers = new LinkedHashSet<>();
-    private CompanionUpdate available;
+    private CompanionUpdate.Plan available;
     private boolean busy;
     private boolean downloading;
     private long checkedAt = -60_000L;
@@ -37,9 +37,10 @@ final class UpdateAction {
     float progress() { return progress; }
 
     String description() {
-        if (downloading) return "正在更新";
+        if (downloading) return "正在更新至 " + available.latestVersion;
         if (busy) return "正在检查更新";
-        return available == null ? "检查更新" : "更新到 " + available.version;
+        if (available == null) return "检查更新";
+        return "更新至 " + available.latestVersion;
     }
 
     void attach(Observer observer) {
@@ -53,16 +54,25 @@ final class UpdateAction {
 
     void click(Context context, Observer observer) {
         if (busy) return;
-        if (available == null) check(context, observer, true);
-        else if (available.delta() != null) download(context, observer, available, false);
-        else offerFull(context, observer, available, "没有适用于当前版本的增量包。");
+        if (available == null || SystemClock.elapsedRealtime() - checkedAt >= 60_000) check(context, observer, true);
+        else offerUpdate(context, observer, available);
     }
 
-    private void offerFull(Context context, Observer observer, CompanionUpdate update, String reason) {
+    private void offerUpdate(Context context, Observer observer, CompanionUpdate.Plan plan) {
         if (!observers.contains(observer)) return;
-        String size = String.format(java.util.Locale.ROOT, "%.1f MB", update.size() / 1048576.0);
-        observer.confirmFull(reason + "是否下载 " + update.version + " 的完整安装包（" + size + "）？", () -> {
-            if (!busy && observers.contains(observer) && available == update) download(context, observer, update, true);
+        if (plan.incrementalReady()) download(context, observer, plan, false);
+        else offerFullUpdate(context, observer, plan, "增量更新链暂不可用。");
+    }
+
+    private void offerFullUpdate(Context context, Observer observer, CompanionUpdate.Plan plan, String reason) {
+        if (!observers.contains(observer)) return;
+        if (!plan.fullReady()) {
+            report(observer, reason + "完整安装包暂不可用，请重试检查。");
+            return;
+        }
+        String size = String.format(java.util.Locale.ROOT, "%.1f MB", plan.downloadSize(true) / 1048576.0);
+        observer.confirmFullUpdate(reason + "\n是否下载 " + plan.latestVersion + " 完整安装包（" + size + "）？", () -> {
+            if (!busy && observers.contains(observer) && available == plan) download(context, observer, plan, true);
         });
     }
 
@@ -78,13 +88,15 @@ final class UpdateAction {
         }
         new Thread(() -> {
             try {
-                CompanionUpdate update = CompanionUpdate.check(app);
+                CompanionUpdate.Plan update = CompanionUpdate.check(app);
                 handler.post(() -> {
                     available = update;
                     if (manual || update != null) record(UPDATE_CHECK, update == null ? CURRENT : AVAILABLE);
                     finish();
-                    if (update != null) report(observer, "发现新版本 " + update.version + "。");
-                    else if (manual) report(observer, "当前已是最新版本。");
+                    if (update != null) {
+                        if (manual) offerUpdate(context, observer, update);
+                        else report(observer, "发现新版本。" + description() + "。");
+                    } else if (manual) report(observer, "当前已是最新版本。");
                 });
             } catch (CompanionUpdate.NoHeadsetPackage missing) {
                 handler.post(() -> {
@@ -95,6 +107,7 @@ final class UpdateAction {
                 });
             } catch (Exception error) {
                 handler.post(() -> {
+                    available = null;
                     if (manual) record(UPDATE_CHECK, FAILED);
                     finish();
                     if (manual) report(observer, "无法检查更新，请检查网络后重试。");
@@ -103,15 +116,15 @@ final class UpdateAction {
         }, "linkdesk-update-check").start();
     }
 
-    private void download(Context context, Observer observer, CompanionUpdate update, boolean full) {
-        long size = (full ? update : update.delta()).size();
+    private void download(Context context, Observer observer, CompanionUpdate.Plan plan, boolean full) {
+        long size = plan.downloadSize(full);
         Context app = context.getApplicationContext();
         begin(true);
         record(UPDATE_DOWNLOAD, REQUESTED);
-        report(observer, full ? "正在下载并验证完整安装包。" : "正在下载并验证增量更新。");
+        report(observer, "正在下载并验证 " + plan.latestVersion + (full ? " 完整安装包。" : " 增量更新。"));
         new Thread(() -> {
             try {
-                update.download(app, full, new java.util.function.LongConsumer() {
+                plan.download(app, full, new java.util.function.LongConsumer() {
                     private long last = -100;
 
                     @Override public void accept(long bytes) {
@@ -119,7 +132,7 @@ final class UpdateAction {
                         if (now - last < 100 && bytes != size) return;
                         last = now;
                         handler.post(() -> {
-                            progress = (float) bytes / size;
+                            progress = Math.max(progress, (float) bytes / size);
                             changed();
                         });
                     }
@@ -134,8 +147,8 @@ final class UpdateAction {
                 handler.post(() -> {
                     record(UPDATE_DOWNLOAD, FAILED);
                     finish();
-                    if (full) report(observer, "下载或验证更新失败，请重试。");
-                    else offerFull(context, observer, update, "增量更新失败。取消后可重试。");
+                    if (full) report(observer, "下载或验证完整安装包失败，请重试。");
+                    else offerFullUpdate(context, observer, plan, "增量更新失败。");
                 });
             }
         }, "linkdesk-update-download").start();

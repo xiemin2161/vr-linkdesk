@@ -1,7 +1,7 @@
 """Fetch and verify the official VR LinkDesk Windows installer."""
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 from http.client import HTTPException, HTTPSConnection
 import json
@@ -11,16 +11,20 @@ from queue import Queue
 import re
 import socket
 import subprocess
+import sys
+import shutil
 from tempfile import mkdtemp, TemporaryDirectory
 from threading import Event, Lock, Thread
-from time import monotonic
+from time import monotonic, sleep
 from urllib.parse import urlsplit
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 
 HOME_PAGE = "https://github.com/xiemin2161/vr-linkdesk"
-LATEST_RELEASE = "https://api.github.com/repos/xiemin2161/vr-linkdesk/releases/latest"
+RELEASES = "https://api.github.com/repos/xiemin2161/vr-linkdesk/releases"
 LATEST_PAGE = HOME_PAGE + "/releases/latest"
+RELEASE_PAGE_SIZE = 50
+MAX_RELEASE_PAGES = 100
 ASSET_HOSTS = frozenset({"release-assets.githubusercontent.com", "objects.githubusercontent.com"})
 MAX_METADATA = 1024 * 1024
 MAX_INSTALLER = 256 * 1024 * 1024
@@ -143,8 +147,17 @@ class Update:
     digest: str
     notes: str = ""
     incremental: bool = False
-    full: "Update | None" = None
     asset_api_url: str | None = None
+
+
+@dataclass(frozen=True)
+class UpdatePlan:
+    latest_version: str
+    latest_notes: str
+    steps: tuple[Update, ...]
+    full: Update | None
+    step_error: str = ""
+    full_error: str = ""
 
 
 def extract_release_items(body):
@@ -181,7 +194,12 @@ def release_sections(current, available=None, path=None):
     except (OSError, UnicodeError):
         current_notes = ""
     sections = []
-    if available and available.version != current:
+    if isinstance(available, UpdatePlan):
+        if available.latest_version != current:
+            sections.append((f"v{available.latest_version}（待更新）", extract_release_items(available.latest_notes) or "暂无更新日志"))
+        for step in reversed(available.steps[:-1]):
+            sections.append((f"v{step.version}", extract_release_items(step.notes) or "暂无更新日志"))
+    elif available and available.version != current:
         sections.append((f"v{available.version}（待更新）", extract_release_items(available.notes) or "暂无更新日志"))
     sections.append((f"v{current}（当前版本）", extract_release_items(current_notes) or "暂无更新日志"))
     return sections
@@ -246,35 +264,41 @@ def response_chunks(response, limit, seconds, *, fast=False):
             window_start, window_bytes = monotonic(), 0
 
 
-def select_update(release, current):
-    installed = VERSION.fullmatch(current)
-    if not installed or not isinstance(release, dict):
-        raise UpdateError("无法识别版本信息。")
+def formal_version(release):
+    if not isinstance(release, dict):
+        raise UpdateError("无法识别发布信息。")
     if release.get("draft") is True or release.get("prerelease") is True:
         return None
     if release.get("draft") is not False or release.get("prerelease") is not False:
         raise UpdateError("无法核实发布状态。")
     tag = release.get("tag_name")
-    latest = VERSION.fullmatch(tag[1:]) if isinstance(tag, str) and tag.startswith("v") else None
-    if not latest:
+    version = VERSION.fullmatch(tag[1:]) if isinstance(tag, str) and tag.startswith("v") else None
+    if not version:
         raise UpdateError("正式发布的版本标签格式有误。")
-    if tuple(map(int, latest.groups())) <= tuple(map(int, installed.groups())):
+    return version.group()
+
+
+def version_key(version):
+    return tuple(map(int, version.split(".")))
+
+
+def select_update(release, current, *, full=False):
+    if not VERSION.fullmatch(current):
+        raise UpdateError("无法识别版本信息。")
+    version = formal_version(release)
+    if version is None or version_key(version) <= version_key(current):
         return None
-    version = latest.group()
-    assets = release.get("assets")
-    delta = f"VR-LinkDesk-Windows-x64-from-{current}-to-{version}-Delta.exe"
-    incremental = isinstance(assets, list) and any(
-        isinstance(item, dict) and item.get("name") == delta for item in assets)
-    full = validated_asset(release, version, f"VR-LinkDesk-Windows-x64-{version}-Setup.exe")
-    return validated_asset(release, version, delta, full) if incremental else full
+    name = (f"VR-LinkDesk-Windows-x64-{version}-Setup.exe" if full else
+            f"VR-LinkDesk-Windows-x64-from-{current}-to-{version}-Delta.exe")
+    return validated_asset(release, version, name, incremental=not full)
 
 
-def validated_asset(release, version, name, full=None):
+def validated_asset(release, version, name, *, incremental=False):
     assets = release.get("assets")
     url = f"{HOME_PAGE}/releases/download/v{version}/{name}"
     matches = [asset for asset in assets if isinstance(asset, dict) and asset.get("name") == name] if isinstance(assets, list) else []
     if len(matches) != 1:
-        raise UpdateError(f"新版 {version} 缺少可用的 Windows 安装包。")
+        raise UpdateError(f"新版 v{version} 缺少唯一的 {'增量包' if incremental else '完整安装包'}。")
     asset = matches[0]
     size = asset.get("size")
     digest = asset.get("digest")
@@ -288,7 +312,43 @@ def validated_asset(release, version, name, full=None):
     api_url = (f"https://api.github.com/repos/xiemin2161/vr-linkdesk/releases/assets/{asset_id}"
                if type(asset_id) is int and asset_id > 0 else None)
     return Update(version, name, url, size, digest[7:].lower(),
-                  release.get("body") if isinstance(release.get("body"), str) else "", full is not None, full, api_url)
+                  release.get("body") if isinstance(release.get("body"), str) else "", incremental, api_url)
+
+
+def select_update_plan(releases, current):
+    if not VERSION.fullmatch(current) or not isinstance(releases, list):
+        raise UpdateError("无法识别版本信息。")
+    newer = {}
+    for release in releases:
+        version = formal_version(release)
+        if version is None or version_key(version) <= version_key(current):
+            continue
+        if version in newer:
+            raise UpdateError("正式发布的版本标签重复。")
+        newer[version] = release
+    if not newer:
+        return None
+    versions = sorted(newer, key=version_key)
+    latest = versions[-1]
+    steps = []
+    full = None
+    step_error = full_error = ""
+    base = current
+    for version in versions:
+        try:
+            steps.append(select_update(newer[version], base))
+        except UpdateError as error:
+            step_error = f"v{base} 至 v{version}：" + str(error)
+            steps.clear()
+            break
+        base = version
+    try:
+        full = select_update(newer[latest], current, full=True)
+    except UpdateError as error:
+        full_error = str(error)
+    latest_notes = newer[latest].get("body")
+    return UpdatePlan(latest, latest_notes if isinstance(latest_notes, str) else "", tuple(steps), full,
+                      step_error, full_error)
 
 
 def release_page_tag(address):
@@ -317,7 +377,8 @@ def fallback_update(current):
         tag = release_page_tag(response.geturl()) if response.status == 200 else None
     if not tag:
         raise UpdateError("无法核实 GitHub 最新正式版本标签。")
-    if tuple(map(int, tag[1:].split("."))) <= tuple(map(int, current.split("."))):
+    version = tag[1:]
+    if version_key(version) <= version_key(current):
         return None
     base = f"{HOME_PAGE}/releases/download/{tag}"
     request = Request(base + "/SHA256SUMS.txt", headers={"User-Agent": "VR LinkDesk", "Accept-Encoding": "identity"})
@@ -331,45 +392,48 @@ def fallback_update(current):
         if not match or match[2] in digests:
             raise UpdateError("正式发布的 SHA-256 校验清单无效。")
         digests[match[2]] = match[1].lower()
-    version = tag[1:]
     full_name = f"VR-LinkDesk-Windows-x64-{version}-Setup.exe"
-    delta_name = f"VR-LinkDesk-Windows-x64-from-{current}-to-{version}-Delta.exe"
-    assets = []
+    # A latest-only manifest cannot establish adjacency, even with a matching patch.
     if full_name not in digests:
-        raise UpdateError("新版缺少 Windows 安装包的 SHA-256 校验值。")
-    for name in (full_name, delta_name):
-        if name in digests:
-            url = f"{base}/{name}"
-            try:
-                size = asset_length(url)
-            except (OSError, HTTPException, ValueError, UpdateError):
-                if name == delta_name:
-                    continue
-                raise
-            assets.append({"name": name, "state": "uploaded", "size": size,
-                           "digest": "sha256:" + digests[name], "browser_download_url": url})
-    return select_update({"tag_name": tag, "draft": False, "prerelease": False, "assets": assets}, current)
+        raise UpdateError("未找到最新正式版完整安装包的校验值。")
+    url = f"{base}/{full_name}"
+    asset = {"name": full_name, "state": "uploaded", "size": asset_length(url),
+             "digest": "sha256:" + digests[full_name], "browser_download_url": url}
+    full = validated_asset({"assets": [asset]}, version, full_name)
+    return UpdatePlan(version, "", (), full, "无法核实连续增量版本，请重新检测更新。")
 
 
-def check_latest(current):
+def check_latest(current, *, refresh=False):
     global _latest_cache
     if not VERSION.fullmatch(current):
         raise UpdateError("无法识别版本信息。")
-    if _latest_cache and _latest_cache[0] == current and monotonic() < _latest_cache[1]:
+    if not refresh and _latest_cache and _latest_cache[0] == current and monotonic() < _latest_cache[1]:
         return _latest_cache[2]
-    request = Request(LATEST_RELEASE, headers={"Accept": "application/vnd.github+json",
-                                              "X-GitHub-Api-Version": "2022-11-28",
-                                              "User-Agent": "VR LinkDesk"})
+    headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
+               "User-Agent": "VR LinkDesk"}
+    releases = []
     try:
-        with direct_open(request) as response:
-            release = json.loads(b"".join(response_chunks(response, MAX_METADATA, 15)))
+        # A latest-only response cannot establish the next formal version.
+        for page in range(1, MAX_RELEASE_PAGES + 1):
+            request = Request(f"{RELEASES}?per_page={RELEASE_PAGE_SIZE}&page={page}", headers=headers)
+            with direct_open(request) as response:
+                if response.status != 200:
+                    raise UpdateError("无法读取正式发布列表。")
+                batch = json.loads(b"".join(response_chunks(response, MAX_METADATA, 15)))
+            if not isinstance(batch, list) or len(batch) > RELEASE_PAGE_SIZE:
+                raise UpdateError("正式发布列表格式无效。")
+            releases.extend(batch)
+            if len(batch) < RELEASE_PAGE_SIZE:
+                break
+        else:
+            raise UpdateError("正式发布列表超出允许页数。")
     except (OSError, HTTPException, ValueError, RecursionError, UpdateError):
         try:
             available = fallback_update(current)
         except (OSError, HTTPException, ValueError, RecursionError, UpdateError) as error:
             raise UpdateError("暂时无法读取 GitHub 正式发布信息，请稍后重试。") from error
     else:
-        available = select_update(release, current)
+        available = select_update_plan(releases, current)
     _latest_cache = (current, monotonic() + CHECK_CACHE_SECONDS, available)
     return available
 
@@ -572,12 +636,217 @@ def discard(installer):
         pass
 
 
-def launch(installer, update):
+def require_verified_installer(installer, update):
     installer = Path(installer)
     cache = update_cache()
     if (installer.parent.parent != cache or not installer.parent.name.startswith("VR-LinkDesk-Update-")
             or installer.name != update.name or is_link_or_junction(cache)
             or is_link_or_junction(installer.parent) or not verified_installer(installer, update)):
         raise UpdateError("安装包已变化或缓存路径无效，请重新下载。")
+    return installer
+
+
+def launch(installer, update):
+    installer = require_verified_installer(installer, update)
     subprocess.Popen([str(installer), "/LINKDESKUPDATE"], cwd=installer.parent, creationflags=subprocess.CREATE_NO_WINDOW,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def download_chain(steps, *, progress=None):
+    total = sum(step.size for step in steps)
+    completed = 0
+    installers = []
+    for step in steps:
+        def report(received, size):
+            if progress:
+                progress(completed + (received if size else step.size), total)
+        installers.append(download(step, progress=report))
+        completed += step.size
+        if progress:
+            progress(completed, total)
+    return installers
+
+
+def installed_version(root):
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                        r"Software\Microsoft\Windows\CurrentVersion\Uninstall\PicoLinkDesk") as key:
+        version, _ = winreg.QueryValueEx(key, "DisplayVersion")
+        location, _ = winreg.QueryValueEx(key, "InstallLocation")
+    if (not isinstance(version, str) or not VERSION.fullmatch(version)
+            or not isinstance(location, str) or Path(location).resolve() != Path(root).resolve()
+            or (Path(root) / "runtime" / "VERSION").read_text(encoding="utf-8").strip() != version):
+        raise UpdateError("当前安装版本或路径不一致。")
+    return version
+
+
+@contextmanager
+def protect_installer(path):
+    if os.name != "nt":
+        yield
+        return
+    import ctypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.restype = ctypes.c_void_p
+    # Prevent concurrent writes and deletion between the final hash check and execution.
+    handle = kernel.CreateFileW(str(path), 0x80000000, 1, None, 3, 0x00200080, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        yield
+    finally:
+        kernel.CloseHandle(ctypes.c_void_p(handle))
+
+
+def apply_chain(root, current, steps, installers):
+    if not steps or len(steps) != len(installers):
+        raise UpdateError("连续增量包清单无效。")
+    # Verify the entire chain before the first installation changes any file.
+    base = current
+    for step, installer in zip(steps, installers):
+        if (not step.incremental or not VERSION.fullmatch(step.version)
+                or version_key(step.version) <= version_key(base)
+                or step.name != f"VR-LinkDesk-Windows-x64-from-{base}-to-{step.version}-Delta.exe"):
+            raise UpdateError("连续增量包版本不匹配。")
+        require_verified_installer(installer, step)
+        base = step.version
+    for step, installer in zip(steps, installers):
+        if installed_version(root) != current:
+            raise UpdateError("当前软件版本已变化，请重新检测更新。")
+        with protect_installer(installer):
+            installer = require_verified_installer(installer, step)
+            result = subprocess.run([str(installer), "/S"], cwd=installer.parent,
+                                    creationflags=subprocess.CREATE_NO_WINDOW, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if result.returncode or installed_version(root) != step.version:
+            raise UpdateError(f"增量安装至 v{step.version} 失败，请重试或选择完整安装包。")
+        current = step.version
+    return current
+
+
+def failed_update(current, target):
+    try:
+        failure = json.loads((update_cache() / "chain-failure.json").read_text(encoding="utf-8"))
+        return failure.get("current") == current and version_key(target) >= version_key(failure.get("target", ""))
+    except (OSError, ValueError, AttributeError, TypeError):
+        return False
+
+
+def record_chain_failure(root, target):
+    current = (Path(root) / "runtime" / "VERSION").read_text(encoding="utf-8").strip()
+    if not VERSION.fullmatch(current):
+        raise UpdateError("无法识别当前版本。")
+    path = update_cache() / "chain-failure.json"
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps({"current": current, "target": target}), encoding="utf-8")
+    temporary.replace(path)
+
+
+def launch_chain(installers, steps, current):
+    for installer, step in zip(installers, steps):
+        require_verified_installer(installer, step)
+    # The embedded Python runtime must be separate from the installation being replaced.
+    runtime = Path(__file__).resolve().parent
+    if not steps or len(steps) != len(installers) or installed_version(runtime.parent) != current:
+        raise UpdateError("当前安装版本已变化，请重新检测更新。")
+    cache = update_cache()
+    for old in cache.glob("VR-LinkDesk-Chain-*"):
+        if not is_link_or_junction(old) and (old / "finished").is_file():
+            shutil.rmtree(old, ignore_errors=True)
+    helper = Path(mkdtemp(prefix="VR-LinkDesk-Chain-", dir=cache))
+    try:
+        for file in runtime.iterdir():
+            if file.is_file() and (file.suffix.lower() in (".dll", ".pyd") and
+                                   file.name not in {"AdbWinApi.dll", "AdbWinUsbApi.dll"} or file.name in
+                                   {"pythonw.exe", "updater.py", "python312.zip", "python312._pth"}):
+                shutil.copy2(file, helper / file.name)
+        manifest = {"parent": os.getpid(), "root": str(runtime.parent), "current": current,
+                    "steps": [asdict(step) for step in steps], "installers": [str(path) for path in installers]}
+        (helper / "chain.json").write_text(json.dumps(manifest), encoding="utf-8")
+        process = subprocess.Popen([str(helper / "pythonw.exe"), "-B", "updater.py", "--run-chain"],
+                                   cwd=helper, creationflags=subprocess.CREATE_NO_WINDOW,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = monotonic() + 5
+        while monotonic() < deadline:
+            if process.poll() is not None:
+                raise UpdateError("无法启动增量更新程序。")
+            if (helper / "ready").is_file():
+                return
+            sleep(0.05)
+        process.terminate()
+        process.wait()
+        raise UpdateError("增量更新程序启动超时。")
+    except Exception:
+        shutil.rmtree(helper, ignore_errors=True)
+        raise
+
+
+def chain_running():
+    import ctypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenMutexW.restype = ctypes.c_void_p
+    mutex = kernel.OpenMutexW(0x100000, False, "Local\\VRLinkDeskUpdateChain")
+    if mutex:
+        kernel.CloseHandle(ctypes.c_void_p(mutex))
+    return bool(mutex)
+
+
+def run_chain():
+    import ctypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateMutexW.restype = ctypes.c_void_p
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    ctypes.set_last_error(0)
+    mutex = kernel.CreateMutexW(None, False, "Local\\VRLinkDeskUpdateChain")
+    if not mutex or ctypes.get_last_error() == 183:
+        if mutex:
+            kernel.CloseHandle(ctypes.c_void_p(mutex))
+        return 1
+    helper = Path(__file__).resolve().parent
+    root = target = None
+    parent = None
+    failed = False
+    should_restart = False
+    try:
+        manifest = json.loads((helper / "chain.json").read_text(encoding="utf-8"))
+        root = Path(manifest["root"])
+        steps = tuple(Update(**step) for step in manifest["steps"])
+        current, target = manifest["current"], steps[-1].version
+        parent = kernel.OpenProcess(0x100000, False, manifest["parent"])
+        if not parent or installed_version(root) != current:
+            raise UpdateError("无法确认当前软件进程或安装版本。")
+        (helper / "ready").touch()
+        if kernel.WaitForSingleObject(ctypes.c_void_p(parent), 60000) != 0:
+            raise UpdateError("当前软件尚未退出，请重新更新。")
+        should_restart = True
+        apply_chain(root, current, steps, manifest["installers"])
+        (update_cache() / "chain-failure.json").unlink(missing_ok=True)
+    except (OSError, ValueError, TypeError, KeyError, IndexError, UpdateError):
+        failed = True
+        if root and target:
+            try:
+                record_chain_failure(root, target)
+            except (OSError, UpdateError):
+                pass
+    finally:
+        if parent:
+            kernel.CloseHandle(ctypes.c_void_p(parent))
+        kernel.CloseHandle(ctypes.c_void_p(mutex))
+        try:
+            (helper / "finished").touch()
+        except OSError:
+            pass
+    if should_restart:
+        try:
+            subprocess.Popen([str(root / "VR LinkDesk.exe")], cwd=helper,
+                             creationflags=subprocess.CREATE_NO_WINDOW)
+        except OSError:
+            failed = True
+    if failed:
+        ctypes.windll.user32.MessageBoxW(None, "连续增量更新未完成。请重新打开软件检查更新，并根据提示重试或确认完整安装包。",
+                                         "VR LinkDesk 更新", 0x30)
+    return int(failed)
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--run-chain"]:
+    raise SystemExit(run_chain())

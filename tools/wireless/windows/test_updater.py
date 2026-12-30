@@ -1,3 +1,5 @@
+from dataclasses import asdict
+import ctypes
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -36,15 +38,15 @@ def release(tag="v0.23.0", content=b"installer"):
 
 class UpdateTests(unittest.TestCase):
     def test_only_newer_formal_release(self):
-        update = updater.select_update(release("v0.23.10"), "0.23.9")
+        update = updater.select_update(release("v0.23.10"), "0.23.9", full=True)
         self.assertEqual(update.version, "0.23.10")
         self.assertEqual(update.name, "VR-LinkDesk-Windows-x64-0.23.10-Setup.exe")
         for payload in (release(), dict(release("v1.0.0"), draft=True), dict(release("v1.0.0"), prerelease=True)):
             self.assertIsNone(updater.select_update(payload, "0.23.0"))
-        self.assertIsNone(updater.select_update(release(), "0.23.1"))
+        self.assertIsNone(updater.select_update(release(), "0.23.1", full=True))
         for tag in ("0.23.0", "V0.23.0", "v0.23", "v0.23.1.0", "v0.23.0-rc.1", "v０.23.0", "v01.2.3"):
             with self.subTest(tag=tag), self.assertRaises(updater.UpdateError):
-                updater.select_update(release(tag), "0.22.0")
+                updater.select_update(release(tag), "0.22.0", full=True)
 
     def test_delta_is_exact_for_both_versions_and_never_downgrades_invalid_metadata(self):
         payload = release("v0.102.0")
@@ -55,7 +57,8 @@ class UpdateTests(unittest.TestCase):
         selected = updater.select_update(payload, "0.101.3")
         self.assertTrue(selected.incremental)
         self.assertEqual(selected.name, name)
-        self.assertFalse(updater.select_update(payload, "0.101.2").incremental)
+        with self.assertRaises(updater.UpdateError):
+            updater.select_update(payload, "0.101.2")
         for field in ("size", "digest", "browser_download_url", "state"):
             with self.subTest(field=field), self.assertRaises(updater.UpdateError):
                 updater.select_update(dict(payload, assets=[*payload["assets"][:1], dict(delta, **{field: None})]),
@@ -68,14 +71,14 @@ class UpdateTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "CURRENT_RELEASE.txt"
             path.write_text("- 功能：当前版本的变化。", encoding="utf-8")
-            update = updater.select_update(dict(release("v0.24.0"), body="- 新版内容\n- 第二行"), "0.23.0")
+            update = updater.select_update(dict(release("v0.24.0"), body="- 新版内容\n- 第二行"), "0.23.0", full=True)
             self.assertEqual(updater.release_sections("0.23.0", update, path),
                              [("v0.24.0（待更新）", "• 新版内容\n• 第二行"),
                               ("v0.23.0（当前版本）", "• 功能：当前版本的变化。")])
             self.assertEqual(updater.release_sections("0.24.0", update, path),
                              [("v0.24.0（当前版本）", "• 功能：当前版本的变化。")])
             path.unlink()
-            empty = updater.select_update(dict(release("v0.24.0"), body=None), "0.23.0")
+            empty = updater.select_update(dict(release("v0.24.0"), body=None), "0.23.0", full=True)
             self.assertEqual(updater.release_sections("0.23.0", empty, path),
                              [("v0.24.0（待更新）", "暂无更新日志"), ("v0.23.0（当前版本）", "暂无更新日志")])
 
@@ -118,39 +121,248 @@ class UpdateTests(unittest.TestCase):
             with self.subTest(field=field, value=value), self.assertRaises(updater.UpdateError):
                 payload = release()
                 payload["assets"][0][field] = value
-                updater.select_update(payload, "0.22.0")
+                updater.select_update(payload, "0.22.0", full=True)
         payload = release()
         payload["assets"] *= 2
         with self.assertRaises(updater.UpdateError):
-            updater.select_update(payload, "0.22.0")
+            updater.select_update(payload, "0.22.0", full=True)
 
-    def test_check_uses_fixed_latest_api_and_bounds_response(self):
+    def test_release_plan_steps_in_semantic_order_and_keeps_matching_notes(self):
+        releases = []
+        for current, target in (("0.109.2", "0.110.0"), ("0.110.0", "0.110.1"), ("0.110.1", "0.110.2")):
+            payload = release("v" + target)
+            payload["body"] = "- Notes " + target
+            name = f"VR-LinkDesk-Windows-x64-from-{current}-to-{target}-Delta.exe"
+            payload["assets"].append(dict(payload["assets"][0], name=name,
+                                          browser_download_url=f"{updater.HOME_PAGE}/releases/download/v{target}/{name}"))
+            releases.append(payload)
+        releases.extend([dict(release("v0.110.3"), draft=True), dict(release("v0.110.4"), prerelease=True)])
+        for current, target in (("0.109.2", "0.110.0"), ("0.110.0", "0.110.1"), ("0.110.1", "0.110.2")):
+            plan = updater.select_update_plan(list(reversed(releases)), current)
+            self.assertEqual(plan.latest_version, "0.110.2")
+            self.assertEqual(plan.steps[0].version, target)
+            self.assertIn(f"from-{current}-to-{target}", plan.steps[0].name)
+            self.assertEqual(plan.steps[0].notes, "- Notes " + target)
+            self.assertEqual(tuple(step.version for step in plan.steps),
+                             tuple(v for v in ("0.110.0", "0.110.1", "0.110.2") if updater.version_key(v) > updater.version_key(current)))
+            self.assertEqual(plan.full.version, "0.110.2")
+            self.assertEqual(plan.latest_notes, "- Notes 0.110.2")
+            self.assertEqual(updater.release_sections(current, plan)[0][1], "• Notes 0.110.2")
+        self.assertIsNone(updater.select_update_plan(releases, "0.110.2"))
+        # The earliest release is mandatory even if a later release offers an exact-current delta.
+        releases[0]["assets"].pop()
+        plan = updater.select_update_plan(releases, "0.109.2")
+        self.assertEqual(plan.latest_version, "0.110.2")
+        self.assertEqual(plan.steps, ())
+        self.assertTrue(plan.step_error)
+        self.assertEqual(plan.full.version, "0.110.2")
+        releases[0]["assets"].append(dict(releases[1]["assets"][1], name="VR-LinkDesk-Windows-x64-from-0.109.2-to-0.110.0-Delta.exe"))
+        self.assertEqual(updater.select_update_plan(releases, "0.109.2").steps, ())
+
+    def test_download_chain_combines_progress_and_reuses_verified_packages(self):
+        steps = [updater.Update(v, v, "", n, "", incremental=True)
+                 for v, n in (("0.110.0", 10), ("0.110.1", 20), ("0.110.2", 30))]
+        received = []
+        def download(step, progress):
+            progress(step.size // 2, step.size)
+            progress(0, None)
+            return step.name
+        with patch.object(updater, "download", side_effect=download) as fetch:
+            self.assertEqual(updater.download_chain(steps, progress=lambda *p: received.append(p)),
+                             [step.name for step in steps])
+            self.assertEqual([call.args[0] for call in fetch.call_args_list], steps)
+        self.assertEqual(received[0], (5, 60))
+        self.assertIn((20, 60), received)
+        self.assertEqual(received[-1], (60, 60))
+
+    def test_apply_chain_stops_on_failed_delta_and_can_resume(self):
+        base = "0.109.2"
+        contents = b"verified"
+        steps = []
+        with TemporaryDirectory() as directory, patch.object(updater, "update_cache", return_value=Path(directory)), \
+             patch.object(subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True):
+            installers = []
+            before = base
+            for target in ("0.110.0", "0.110.1", "0.110.2"):
+                name = f"VR-LinkDesk-Windows-x64-from-{before}-to-{target}-Delta.exe"
+                step = updater.Update(target, name, "", len(contents), sha256(contents).hexdigest(), incremental=True)
+                steps.append(step)
+                folder = Path(directory) / f"VR-LinkDesk-Update-{target}"
+                folder.mkdir()
+                installer = folder / name
+                installer.write_bytes(contents)
+                installers.append(installer)
+                before = target
+
+            with patch.object(updater, "installed_version", side_effect=[base, "0.110.0", "0.110.0"]), \
+                 patch.object(subprocess, "run", side_effect=[Mock(returncode=0), Mock(returncode=2)]) as run:
+                with self.assertRaises(updater.UpdateError):
+                    updater.apply_chain(Path(directory), base, steps, installers)
+                self.assertEqual([call.args[0] for call in run.call_args_list],
+                                 [[str(path), "/S"] for path in installers[:2]])
+                self.assertTrue(all(call.kwargs["creationflags"] == 0x08000000 for call in run.call_args_list))
+
+            with patch.object(updater, "installed_version", side_effect=["0.110.0", "0.110.1", "0.110.1", "0.110.2"]), \
+                 patch.object(subprocess, "run", return_value=Mock(returncode=0)) as run:
+                self.assertEqual(updater.apply_chain(Path(directory), "0.110.0", steps[1:], installers[1:]), "0.110.2")
+                self.assertEqual([call.args[0] for call in run.call_args_list],
+                                 [[str(path), "/S"] for path in installers[1:]])
+
+            installers[-1].write_bytes(b"tampered")
+            with patch.object(subprocess, "run") as run:
+                with self.assertRaises(updater.UpdateError):
+                    updater.apply_chain(Path(directory), base, steps, installers)
+                run.assert_not_called()
+
+    def test_launch_chain_copies_runtime_outside_mutable_installation(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve() / "installed"
+            runtime = root / "runtime"
+            runtime.mkdir(parents=True)
+            cache = Path(directory).resolve() / "cache"
+            cache.mkdir()
+            for file in ("pythonw.exe", "python312.dll", "python312.zip", "python312._pth",
+                         "updater.py", "_ctypes.pyd", "libffi-8.dll", "assistant.py", "AdbWinApi.dll"):
+                (runtime / file).write_bytes(file.encode())
+            name = "VR-LinkDesk-Windows-x64-from-0.109.2-to-0.110.0-Delta.exe"
+            payload = b"installer"
+            step = updater.Update("0.110.0", name, "", len(payload), sha256(payload).hexdigest(), incremental=True)
+            folder = cache / "VR-LinkDesk-Update-step"
+            folder.mkdir()
+            installer = folder / name
+            installer.write_bytes(payload)
+
+            def spawn(arguments, cwd, **kwargs):
+                self.assertEqual(cwd.parent, cache)
+                self.assertEqual(Path(arguments[0]), cwd / "pythonw.exe")
+                self.assertEqual(arguments[1:], ["-B", "updater.py", "--run-chain"])
+                self.assertEqual((cwd / "python312.dll").read_bytes(), b"python312.dll")
+                self.assertEqual((cwd / "updater.py").read_bytes(), b"updater.py")
+                self.assertEqual((cwd / "_ctypes.pyd").read_bytes(), b"_ctypes.pyd")
+                self.assertFalse((cwd / "assistant.py").exists())
+                self.assertFalse((cwd / "AdbWinApi.dll").exists())
+                manifest = json.loads((cwd / "chain.json").read_text())
+                self.assertEqual(manifest["root"], str(root))
+                self.assertEqual(manifest["installers"], [str(installer)])
+                self.assertEqual(kwargs["creationflags"], 0x08000000)
+                (cwd / "ready").touch()
+                return Mock(poll=Mock(return_value=None))
+
+            with patch.object(updater, "__file__", str(runtime / "updater.py")), \
+                 patch.object(updater, "update_cache", return_value=cache), \
+                 patch.object(updater, "installed_version", return_value="0.109.2"), \
+                 patch.object(subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True), \
+                 patch.object(subprocess, "Popen", side_effect=spawn) as run:
+                updater.launch_chain([installer], (step,), "0.109.2")
+                self.assertEqual(run.call_count, 1)
+
+    def test_runner_waits_for_original_process_before_install_and_restarts_once(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve() / "installed"
+            runtime = root / "runtime"
+            runtime.mkdir(parents=True)
+            (runtime / "VERSION").write_text("0.109.2")
+            cache = Path(directory).resolve() / "cache"
+            cache.mkdir()
+            helper = cache / "VR-LinkDesk-Chain-process"
+            helper.mkdir()
+            step = updater.Update("0.110.0", "delta.exe", "", 1, "digest", incremental=True)
+            manifest = {"parent": 77, "root": str(root), "current": "0.109.2",
+                        "steps": [asdict(step)], "installers": ["delta.exe"]}
+            (helper / "chain.json").write_text(json.dumps(manifest))
+            kernel = Mock()
+            kernel.CreateMutexW.return_value = 123
+            kernel.OpenProcess.return_value = 456
+            kernel.WaitForSingleObject.return_value = 0
+            user32 = Mock()
+            for failed in (False, True):
+                def apply(root_path, current, steps, installers):
+                    self.assertTrue((helper / "ready").is_file())
+                    kernel.WaitForSingleObject.assert_called_once()
+                    self.assertEqual(kernel.WaitForSingleObject.call_args.args[0].value, 456)
+                    if failed:
+                        (runtime / "VERSION").write_text("0.109.2")
+                        raise updater.UpdateError("安装失败")
+                    (runtime / "VERSION").write_text("0.110.0")
+                    return "0.110.0"
+
+                kernel.reset_mock()
+                user32.reset_mock()
+                with patch.object(updater, "__file__", str(helper / "updater.py")), \
+                     patch.object(updater, "update_cache", return_value=cache), \
+                     patch.object(updater, "installed_version", return_value="0.109.2"), \
+                     patch.object(updater, "apply_chain", side_effect=apply), \
+                     patch.object(ctypes, "WinDLL", return_value=kernel, create=True), \
+                     patch.object(ctypes, "set_last_error", create=True), \
+                     patch.object(ctypes, "get_last_error", return_value=0, create=True), \
+                     patch.object(ctypes, "windll", Mock(user32=user32), create=True), \
+                     patch.object(subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True), \
+                     patch.object(subprocess, "Popen") as restart:
+                    self.assertEqual(updater.run_chain(), int(failed))
+                    restart.assert_called_once_with([str(root / "VR LinkDesk.exe")], cwd=helper, creationflags=0x08000000)
+                    self.assertEqual(bool(user32.MessageBoxW.call_count), failed)
+                    self.assertEqual(updater.failed_update("0.109.2", "0.110.0"), failed)
+                    self.assertTrue((helper / "finished").is_file())
+
+    def test_missing_later_delta_blocks_entire_chain(self):
+        first = release("v0.110.0")
+        name = "VR-LinkDesk-Windows-x64-from-0.109.2-to-0.110.0-Delta.exe"
+        first["assets"].append(dict(first["assets"][0], name=name,
+                                    browser_download_url=f"{updater.HOME_PAGE}/releases/download/v0.110.0/{name}"))
+        plan = updater.select_update_plan([first, release("v0.110.1")], "0.109.2")
+        self.assertEqual(plan.steps, ())
+        self.assertIn("v0.110.0 至 v0.110.1", plan.step_error)
+        self.assertEqual(plan.full.version, "0.110.1")
+
+    def test_check_lists_formal_releases_and_bounds_response(self):
+        payload = [release(), release("v0.22.0")]
         with patch.object(updater, "_latest_cache", None), patch.object(updater, "build_opener") as opener:
-            opener.return_value.open.return_value = Response(json.dumps(release()).encode())
-            self.assertEqual(updater.check_latest("0.22.0").version, "0.23.0")
+            opener.return_value.open.return_value = Response(json.dumps(payload).encode())
+            plan = updater.check_latest("0.22.0")
+            self.assertEqual(plan.latest_version, "0.23.0")
+            self.assertEqual(plan.steps, ())
+            self.assertEqual(plan.full.version, "0.23.0")
             request = opener.return_value.open.call_args.args[0]
-            self.assertEqual(request.full_url, updater.LATEST_RELEASE)
+            self.assertEqual(request.full_url, updater.RELEASES + "?per_page=50&page=1")
             self.assertFalse(opener.call_args.args[0].hosts)
             self.assertEqual(opener.call_args.args[1].proxies, {})
             self.assertIsInstance(opener.call_args.args[2], updater.DirectHTTPSHandler)
             opener.return_value.open.return_value = Response(b" " * (updater.MAX_METADATA + 1))
-            self.assertEqual(updater.check_latest("0.22.0").version, "0.23.0")
+            self.assertIs(updater.check_latest("0.22.0"), plan)
             self.assertEqual(opener.return_value.open.call_count, 1)
+            opener.return_value.open.return_value = Response(json.dumps(payload).encode())
+            self.assertEqual(updater.check_latest("0.22.0", refresh=True), plan)
+            self.assertEqual(opener.return_value.open.call_count, 2)
+            opener.return_value.open.return_value = Response(b" " * (updater.MAX_METADATA + 1))
             with patch.object(updater, "monotonic", return_value=updater._latest_cache[1] + 1), \
                  patch.object(updater, "fallback_update", side_effect=OSError), self.assertRaises(updater.UpdateError):
                 updater.check_latest("0.22.0")
 
+    def test_release_list_pagination_preserves_semantic_order(self):
+        with patch.object(updater, "_latest_cache", None), patch.object(updater, "RELEASE_PAGE_SIZE", 2), \
+             patch.object(updater, "direct_open", side_effect=[Response(json.dumps([release("v0.23.2"), release("v0.23.1")]).encode()),
+                  Response(json.dumps([release(), release("v0.22.0")]).encode()), Response(b"[]")]) as fetch:
+            plan = updater.check_latest("0.22.0")
+            self.assertEqual(plan.latest_version, "0.23.2")
+            self.assertEqual(plan.steps, ())
+            self.assertEqual([call.args[0].full_url for call in fetch.call_args_list],
+                             [updater.RELEASES + "?per_page=2&page=1", updater.RELEASES + "?per_page=2&page=2",
+                              updater.RELEASES + "?per_page=2&page=3"])
+
     def test_official_fallback_metadata_and_exact_redirect(self):
-        update = updater.select_update(release(), "0.22.0")
+        update = updater.select_update(release(), "0.22.0", full=True)
         tag_url = updater.HOME_PAGE + "/releases/tag/v0.23.0"
         manifest = f"{update.digest}  {update.name}\n".encode()
         replies = [OSError("API unavailable"), Reply(url=tag_url), Reply(manifest),
                    Reply(headers={"Content-Length": str(update.size)})]
         with patch.object(updater, "_latest_cache", None), patch.object(updater, "direct_open", side_effect=replies) as fetch:
-            self.assertEqual(updater.check_latest("0.22.0"), update)
+            plan = updater.check_latest("0.22.0")
+            self.assertEqual(plan.steps, ())
+            self.assertEqual(plan.latest_version, "0.23.0")
+            self.assertEqual(plan.full, update)
             requests = [call.args[0] for call in fetch.call_args_list]
             self.assertEqual([req.full_url for req in requests],
-                             [updater.LATEST_RELEASE, updater.LATEST_PAGE,
+                             [updater.RELEASES + "?per_page=50&page=1", updater.LATEST_PAGE,
                               updater.HOME_PAGE + "/releases/download/v0.23.0/SHA256SUMS.txt", update.url])
             self.assertEqual([req.get_method() for req in requests], ["GET", "HEAD", "GET", "HEAD"])
         origin = Request(updater.LATEST_PAGE, method="HEAD")
@@ -163,8 +375,12 @@ class UpdateTests(unittest.TestCase):
                 updater.fallback_update("0.22.0")
         delta = f"{update.digest}  VR-LinkDesk-Windows-x64-from-0.22.0-to-0.23.0-Delta.exe\n".encode()
         with patch.object(updater, "direct_open", side_effect=[Reply(url=tag_url), Reply(manifest + delta),
-                                                             Reply(headers={"Content-Length": str(update.size)}), OSError()]):
-            self.assertEqual(updater.fallback_update("0.22.0"), update)
+                          Reply(headers={"Content-Length": str(update.size)})]) as fetch:
+            plan = updater.fallback_update("0.22.0")
+            self.assertEqual(plan.steps, ())
+            self.assertEqual(plan.latest_version, "0.23.0")
+            self.assertEqual(plan.full, update)
+            self.assertEqual(fetch.call_count, 3)
 
     def test_direct_race_and_slow_route_priority(self):
         v6 = (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001:db8::1", 443, 0, 0))
@@ -193,7 +409,7 @@ class UpdateTests(unittest.TestCase):
         content = bytes(range(64))
         payload = release(content=content)
         payload["assets"][0]["id"] = 123
-        update = updater.select_update(payload, "0.22.0")
+        update = updater.select_update(payload, "0.22.0", full=True)
         cdn = "https://release-assets.githubusercontent.com/test?signature=signed"
         requests = []
 
@@ -216,7 +432,7 @@ class UpdateTests(unittest.TestCase):
 
     def test_failed_segment_preserves_contiguous_prefix_for_single_resume(self):
         content = bytes(range(64))
-        update = updater.select_update(release(content=content), "0.22.0")
+        update = updater.select_update(release(content=content), "0.22.0", full=True)
         requests = []
 
         def fetch(request, *_):
@@ -236,7 +452,7 @@ class UpdateTests(unittest.TestCase):
 
     def test_parallel_first_range_is_persisted_and_retried_from_written_offset(self):
         content = bytes(range(64))
-        update = updater.select_update(release(content=content), "0.22.0")
+        update = updater.select_update(release(content=content), "0.22.0", full=True)
         requests = []
         with TemporaryDirectory() as directory:
             partial = Path(directory) / (update.digest + ".part")
@@ -267,7 +483,7 @@ class UpdateTests(unittest.TestCase):
 
     def test_last_single_attempt_accepts_slow_progress(self):
         content = b"installer"
-        update = updater.select_update(release(content=content), "0.22.0")
+        update = updater.select_update(release(content=content), "0.22.0", full=True)
         attempts = []
         def chunks(response, limit, seconds, *, fast=False):
             attempts.append(fast)
@@ -304,7 +520,7 @@ class UpdateTests(unittest.TestCase):
                 handler.redirect_request(origin, None, 302, "Found", {}, target)
 
     def test_download_requires_size_and_digest_and_cleans_failures(self):
-        update = updater.select_update(release(), "0.22.0")
+        update = updater.select_update(release(), "0.22.0", full=True)
         with TemporaryDirectory() as parent, patch.object(updater, "build_opener") as opener:
             from tempfile import mkdtemp
             with patch.object(updater, "update_cache", return_value=Path(parent)):
@@ -322,7 +538,7 @@ class UpdateTests(unittest.TestCase):
 
     def test_download_reports_written_bytes_before_verification(self):
         content = b"D" * (128 * 1024 + 31)
-        update = updater.select_update(release(content=content), "0.22.0")
+        update = updater.select_update(release(content=content), "0.22.0", full=True)
         progress = Mock()
         with TemporaryDirectory() as parent, patch.object(updater, "build_opener") as opener:
             from tempfile import mkdtemp
@@ -336,7 +552,7 @@ class UpdateTests(unittest.TestCase):
             updater.discard(installer)
 
     def test_resume_after_interruption(self):
-        update = updater.select_update(release(), "0.22.0")
+        update = updater.select_update(release(), "0.22.0", full=True)
         with TemporaryDirectory() as parent, patch.object(updater, "update_cache", return_value=Path(parent)), patch.object(updater, "build_opener") as opener:
             fetch = opener.return_value.open
             fetch.return_value = Response(b"inst")
@@ -357,7 +573,7 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual(installer.read_bytes(), b"installer")
 
     def test_verified_legacy_installer_reused_after_process_restart_without_network(self):
-        update = updater.select_update(release(), "0.22.0")
+        update = updater.select_update(release(), "0.22.0", full=True)
         with TemporaryDirectory() as parent:
             folder = Path(parent) / "VR-LinkDesk-Update-legacy"
             folder.mkdir()
@@ -375,7 +591,7 @@ print(updater.download(u))
             self.assertEqual(Path(result.stdout.strip()), folder / update.name)
 
     def test_resume_and_corruption_recovery_in_fresh_process(self):
-        update = updater.select_update(release(), "0.22.0")
+        update = updater.select_update(release(), "0.22.0", full=True)
         script = """import io, json, pathlib, sys, updater
 u = updater.Update(sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), sys.argv[6])
 updater.update_cache = lambda: pathlib.Path(sys.argv[1])
@@ -402,7 +618,7 @@ print(json.dumps({'range': seen, 'data': path.read_text()}))
                 self.assertEqual(json.loads(result.stdout), {"range": [expected], "data": "installer"})
 
     def test_damaged_or_wrong_version_installer_is_not_reused(self):
-        update = updater.select_update(release(), "0.22.0")
+        update = updater.select_update(release(), "0.22.0", full=True)
         with TemporaryDirectory() as parent, patch.object(updater, "update_cache", return_value=Path(parent)), \
              patch.object(updater, "build_opener") as opener:
             folder = Path(parent) / "VR-LinkDesk-Update-legacy"
@@ -416,7 +632,7 @@ print(json.dumps({'range': seen, 'data': path.read_text()}))
             self.assertEqual(selected.read_bytes(), b"installer")
 
     def test_complete_valid_partial_is_reused_without_network(self):
-        update = updater.select_update(release(), "0.22.0")
+        update = updater.select_update(release(), "0.22.0", full=True)
         with TemporaryDirectory() as parent, patch.object(updater, "update_cache", return_value=Path(parent)), \
              patch.object(updater, "build_opener") as opener:
             (Path(parent) / (update.digest + ".part")).write_bytes(b"installer")
@@ -425,7 +641,7 @@ print(json.dumps({'range': seen, 'data': path.read_text()}))
             self.assertEqual(installer.read_bytes(), b"installer")
 
     def test_linked_legacy_directory_is_not_reused(self):
-        update = updater.select_update(release(), "0.22.0")
+        update = updater.select_update(release(), "0.22.0", full=True)
         with TemporaryDirectory() as parent, TemporaryDirectory() as outside, \
              patch.object(updater, "update_cache", return_value=Path(parent)), patch.object(updater, "build_opener") as opener:
             (Path(outside) / update.name).write_bytes(b"installer")
@@ -436,7 +652,7 @@ print(json.dumps({'range': seen, 'data': path.read_text()}))
             self.assertNotEqual(installer.parent.name, "VR-LinkDesk-Update-link")
 
     def test_corrupt_completed_partial_redownloads_from_start(self):
-        update = updater.select_update(release(), "0.22.0")
+        update = updater.select_update(release(), "0.22.0", full=True)
         with TemporaryDirectory() as parent, patch.object(updater, "update_cache", return_value=Path(parent)), \
              patch.object(updater, "build_opener") as opener:
             (Path(parent) / (update.digest + ".part")).write_bytes(b"tampered!")
@@ -446,7 +662,7 @@ print(json.dumps({'range': seen, 'data': path.read_text()}))
             self.assertEqual(installer.read_bytes(), b"installer")
 
     def test_launch_rechecks_cached_installer_before_running(self):
-        update = updater.select_update(release(), "0.22.0")
+        update = updater.select_update(release(), "0.22.0", full=True)
         with TemporaryDirectory() as parent, patch.object(updater, "update_cache", return_value=Path(parent)), \
              patch.object(subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True), patch.object(subprocess, "Popen") as spawn:
             directory = Path(parent) / "VR-LinkDesk-Update-test"

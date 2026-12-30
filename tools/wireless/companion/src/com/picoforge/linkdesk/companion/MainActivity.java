@@ -83,12 +83,12 @@ public final class MainActivity extends Activity {
             showNotice(message);
         }
 
-        @Override public void confirmFull(String message, Runnable confirm) {
+        @Override public void confirmFullUpdate(String message, Runnable full) {
             if (isFinishing() || isDestroyed()) return;
-            new android.app.AlertDialog.Builder(MainActivity.this)
-                    .setTitle("下载完整安装包？").setMessage(message)
-                    .setNegativeButton("取消", null)
-                    .setPositiveButton("下载完整包", (dialog, which) -> confirm.run()).show();
+            android.app.AlertDialog.Builder dialog = new android.app.AlertDialog.Builder(MainActivity.this)
+                    .setTitle("软件更新").setMessage(message).setNegativeButton("取消", null);
+            dialog.setPositiveButton("全量更新", (ignored, which) -> full.run());
+            dialog.show();
         }
 
         @Override public void install() {

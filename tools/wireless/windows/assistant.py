@@ -3835,6 +3835,7 @@ class Assistant(wx.Frame):
         self.checking_update = False
         self.updating = False
         self.update_waiting = False
+        self.update_failed = False
         self.file_request = None
         self.apps_request = None
         self.pending = None
@@ -8102,7 +8103,7 @@ class Assistant(wx.Frame):
         self.check_manual = manual
         self.update_animation_start = monotonic()
         self.check_future = (self.update_worker.submit(events.execute, "更新与设置", "检查客户端更新",
-                                                       updater.check_latest, self.current_version)
+                                                       updater.check_latest, self.current_version, refresh=True)
                              if manual else self.update_worker.submit(updater.check_latest, self.current_version))
         self.spin_timer.Start(29)
 
@@ -8145,8 +8146,9 @@ class Assistant(wx.Frame):
             error = "无法检测更新，请稍后重试。"
         available = self.available_update
         self.release_notes.update_notes(available)
-        action = f"更新至 v{available.version}" if available else "检测更新"
-        self.update_badge.display(action if available else "")
+        self.update_failed = bool(available and updater.failed_update(self.current_version, available.latest_version))
+        action = f"更新至 v{available.latest_version}" if available else "检测更新"
+        self.update_badge.display(f"最新 v{available.latest_version}" if available else "")
         icon = self.install_icon if available else self.check_frames[0]
         self.check_update_button.SetBitmap(icon)
         self.check_update_button.SetBitmapDisabled(icon)
@@ -8154,8 +8156,10 @@ class Assistant(wx.Frame):
         self.check_update_button.SetToolTip(action)
         self.check_update_button.GetParent().GetParent().Layout()
         if manual:
-            message = f"发现新版 {available.version}。" if available else "已是最新版本。"
-            self.toast(error or message, bool(error))
+            message = f"最新正式版 v{available.latest_version}。" if available else "已是最新版本。"
+            if available and available.step_error:
+                message += available.step_error + (" 点击更新可确认完整包或重新检测。" if available.full else " 请重试。")
+            self.toast(error or message, bool(error or (available and available.step_error)))
 
     def show_overport_version(self, future):
         if self.closing:
@@ -8263,9 +8267,9 @@ class Assistant(wx.Frame):
         task = events.Task("更新与设置", "更新客户端")
         task.emit(stage, "failed", "UPDATE_BLOCKED", reason + "。", "完成当前操作后重试。", terminal=True)
 
-    def install_update(self, event, *, full_after_failure=False):
-        available = self.available_update
-        if self.updating or self.update_waiting or self.checking_update or not available:
+    def install_update(self, event):
+        plan = self.available_update
+        if self.updating or self.update_waiting or self.checking_update or not plan:
             return
         reason = self.update_blocking_reason()
         if reason:
@@ -8282,41 +8286,54 @@ class Assistant(wx.Frame):
             self.check_update_button.Disable()
             self.toast("正在等待设备状态检查完成，然后开始更新。", info=True)
             return
-        if not available.incremental or full_after_failure:
-            selected = available.full if full_after_failure else available
-            reason = "增量更新失败" if full_after_failure else "当前版本没有匹配的增量包"
-            message = (f"{reason}。要下载 v{selected.version} 的完整安装包"
-                       f"（{selected.size / 1048576:.1f} MB）吗？")
-            with wx.MessageDialog(self, message, "下载完整安装包", wx.YES_NO | wx.NO_DEFAULT) as dialog:
-                dialog.SetYesNoLabels("下载完整包", "取消")
-                if dialog.ShowModal() != wx.ID_YES:
-                    return
-            if self.closing or self.pending or self.update_blocking_reason() or available != self.available_update:
+        full = False
+        if (not plan.steps or self.update_failed) and plan.full:
+            detail = plan.step_error or "之前的增量更新未完成。"
+            message = (f"{detail}\n更新至最新正式版 v{plan.latest_version}，也可以下载完整安装包"
+                       f"（{plan.full.size / 1048576:.1f} MB）。")
+            retry = "重试增量" if plan.steps else "重新检测"
+            with wx.MessageDialog(self, message, "更新 VR LinkDesk",
+                                  wx.YES_NO | wx.CANCEL | wx.NO_DEFAULT) as dialog:
+                dialog.SetYesNoCancelLabels("下载完整包", retry, "取消")
+                choice = dialog.ShowModal()
+            if choice == wx.ID_YES:
+                full = True
+            elif choice != wx.ID_NO:
+                return
+            elif not plan.steps:
+                self.check_updates(manual=True)
+                return
+            if self.closing or self.pending or self.update_blocking_reason() or plan != self.available_update:
                 self.toast("当前状态已变化，请重新点击更新。", True)
                 return
-            available = selected
+        if not full and not plan.steps:
+            error = plan.step_error or "无法读取连续增量包。"
+            self.log_update_blocked("准备下载", error)
+            self.toast(error + " 请重新检测更新。", True)
+            self.check_updates(manual=True)
+            return
         self.updating = True
         self.update_progress = (0, None)
         self.update_animation_start = monotonic()
-        self.check_update_button.SetName("正在下载并校验安装包")
+        self.check_update_button.SetName(f"正在更新至 v{plan.latest_version}")
         self.check_update_button.Disable()
         self.spin_timer.Start(29)
-        self.toast("正在下载并校验增量包…" if available.incremental else "正在下载并校验完整包…", info=True)
+        self.toast(f"正在下载并校验更新至 v{plan.latest_version}…", info=True)
 
         def report(received, total):
             # The timer reads one complete sample without scheduling a UI event for each chunk.
             self.update_progress = (received, total)
 
-        def done(installer, error):
+        def done(installers, error):
             self.spin_timer.Stop()
             self.updating = False
-            self.check_update_button.SetName(f"更新至 v{available.version}")
+            self.check_update_button.SetName(f"更新至 v{plan.latest_version}")
             self.check_update_button.SetBitmapDisabled(self.install_icon)
             self.check_update_button.Enable()
             if error:
-                self.toast(error, True)
-                if getattr(available, "full", None) and available == self.available_update:
-                    self.install_update(None, full_after_failure=True)
+                if not full:
+                    self.update_failed = True
+                self.toast(error + (" 请点击更新重试或确认完整包。" if not full else ""), True)
                 return
             reason = self.update_blocking_reason()
             if reason or self.pending:
@@ -8330,16 +8347,22 @@ class Assistant(wx.Frame):
                 self.toast("头显直连操作正在执行，请完成后再更新。", True)
                 return
             try:
-                updater.launch(installer, available)
+                if full:
+                    updater.launch(installers, plan.full)
+                else:
+                    updater.launch_chain(installers, plan.steps, self.current_version)
             except (OSError, updater.UpdateError):
                 self.direct_session.request({"op": "end-update-handoff"})
+                if not full:
+                    self.update_failed = True
                 task = events.Task("更新与设置", "更新客户端")
-                task.emit("启动安装向导", "failed", "UPDATE_LAUNCH_FAILED", "无法启动 Windows 安装向导。", "请重试。", terminal=True)
-                self.toast("无法启动 Windows 安装向导，请重试。", True)
+                task.emit("启动安装向导", "failed", "UPDATE_LAUNCH_FAILED", "无法启动 Windows 更新程序。", "请重试。", terminal=True)
+                self.toast("无法启动 Windows 更新程序，请重试。", True)
                 return
             self.exit_application()
 
-        self.submit(lambda: updater.download(available, progress=report), done,
+        self.submit(lambda: updater.download(plan.full, progress=report) if full else
+                    updater.download_chain(plan.steps, progress=report), done,
                     log=("更新与设置", "下载客户端更新"))
 
     def copy_address(self, event):
@@ -9925,6 +9948,10 @@ class Assistant(wx.Frame):
 
 
 def main(login_background=False):
+    if updater.chain_running():
+        if not login_background:
+            ctypes.windll.user32.MessageBoxW(None, "VR LinkDesk 正在安装更新，请等待更新完成。", "VR LinkDesk", 0x40)
+        return
     os.environ["LINKDESK_AUTO_TRANSPORT"] = "1"
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("VRLinkDesk.Desktop")
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)

@@ -103,8 +103,8 @@ internal fun LinkDeskPanel(
         LaunchedEffect(flow.ready, confirmation) {
             if (!flow.ready || confirmation != null) app.finishClose(false)
         }
-        val fullUpdate = app.fullUpdatePrompt
-        val blocked = app.qualityOpen || confirmClose || confirmation != null || app.helpOpen || fullUpdate != null
+        val updatePrompt = app.updatePrompt
+        val blocked = app.qualityOpen || confirmClose || confirmation != null || app.helpOpen || updatePrompt != null
         CompositionLocalProvider(LocalBlocked provides blocked) {
             Box(Modifier.fillMaxSize().then(if (blocked) Modifier.clearAndSetSemantics {} else Modifier)) {
                 if (app.migrationOpen) PairingSelection(app)
@@ -216,15 +216,17 @@ internal fun LinkDeskPanel(
                     }
                 }
             }
-        } else if (fullUpdate != null) PanelDialog(220) {
+        } else if (updatePrompt != null) PanelDialog(250) {
             Column(Modifier.fillMaxSize().padding(22.dp)) {
-                Section("下载完整安装包？", R.drawable.line_folder, compact = true)
+                Section("软件更新", R.drawable.line_folder, compact = true)
                 Spacer(Modifier.height(12.dp))
                 Rule()
-                Label(fullUpdate.first, 15, modifier = Modifier.weight(1f).padding(top = 12.dp))
+                Label(updatePrompt.message, 15, modifier = Modifier.weight(1f).padding(top = 12.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Box(Modifier.weight(1f)) { ActionButton("取消") { app.finishFullUpdate(false) } }
-                    Box(Modifier.weight(1f)) { ActionButton("下载完整包") { app.finishFullUpdate(true) } }
+                    Box(Modifier.weight(1f)) { ActionButton("取消") { app.finishUpdate(null) } }
+                    Box(Modifier.weight(1f)) {
+                        ActionButton("全量更新") { app.finishUpdate(updatePrompt.full) }
+                    }
                 }
             }
         } else if (app.qualityOpen) PanelDialog(278) {

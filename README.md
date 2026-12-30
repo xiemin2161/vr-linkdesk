@@ -6,7 +6,7 @@
 
 头显重启后，请手动打开头显助手。若已启用「连上 Wi-Fi 时自动开启无线调试」，等待助手恢复无线调试。若仍显示「未开启」，点击「开启无线调试」。保持电脑客户端运行并开启自动重连。
 
-[下载安装](#下载-01102) · [设备兼容性](#设备兼容性) · [首次连接](#首次连接) · [常见问题](#常见问题) · [更新日志](CHANGELOG.md)
+[下载安装](#下载-01110) · [设备兼容性](#设备兼容性) · [首次连接](#首次连接) · [常见问题](#常见问题) · [更新日志](CHANGELOG.md)
 
 ## 头显实时投屏
 
@@ -16,32 +16,32 @@
 
 本文图片均为 Mac 客户端 0.83.3 连接 PICO Space Pro 时的实拍截图。后续版本的界面可能已有调整。
 
-## 下载 0.110.2
+## 下载 0.111.0
 
-**从 0.110.1 升级到 0.110.2**　只需下载对应平台的增量包。首次安装或从其他版本升级，请选择完整包。 [增量安装步骤](docs/增量更新.md)
+**从 0.110.2 升级到 0.111.0**　只需下载对应平台的增量包。更早版本可按正式发布顺序逐步升级。首次安装或想直接升到最新版，请选择完整包。 [增量安装步骤](docs/增量更新.md)
 
-| 平台 | 完整包 | 0.110.1 → 0.110.2 增量包 |
+| 平台 | 完整包 | 0.110.2 → 0.111.0 增量包 |
 | --- | --- | --- |
-| Mac（Apple Silicon，macOS 14 及以上） | [DMG · 177.27 MiB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.110.2/VR-LinkDesk-macOS-arm64-0.110.2.dmg) | [ZIP · 2.40 MiB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.110.2/VR-LinkDesk-macOS-arm64-from-0.110.1-to-0.110.2-Delta.zip) |
-| Windows 10 / 11（x64） | [EXE · 168.68 MiB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.110.2/VR-LinkDesk-Windows-x64-0.110.2-Setup.exe) | [EXE · 8.56 MiB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.110.2/VR-LinkDesk-Windows-x64-from-0.110.1-to-0.110.2-Delta.exe) |
-| 通用头显助手（Android 11 及以上，ARM64） | [APK · 26.86 MiB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.110.2/VR-LinkDesk-PICO-arm64-0.110.2.apk) | [ZIP · 0.08 MiB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.110.2/VR-LinkDesk-PICO-arm64-from-0.110.1-to-0.110.2-Delta.zip) |
+| Mac（Apple Silicon，macOS 14 及以上） | [DMG · 177.32 MiB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.111.0/VR-LinkDesk-macOS-arm64-0.111.0.dmg) | [ZIP · 11.30 MiB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.111.0/VR-LinkDesk-macOS-arm64-from-0.110.2-to-0.111.0-Delta.zip) |
+| Windows 10 / 11（x64） | [EXE · 168.69 MiB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.111.0/VR-LinkDesk-Windows-x64-0.111.0-Setup.exe) | [EXE · 8.61 MiB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.111.0/VR-LinkDesk-Windows-x64-from-0.110.2-to-0.111.0-Delta.exe) |
+| 通用头显助手（Android 11 及以上，ARM64） | [APK · 26.86 MiB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.111.0/VR-LinkDesk-PICO-arm64-0.111.0.apk) | [ZIP · 4.51 MiB](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.111.0/VR-LinkDesk-PICO-arm64-from-0.110.2-to-0.111.0-Delta.zip) |
 
 Windows 可直接运行增量安装程序。Mac 和头显的增量 ZIP 需要先重建应用。已安装头显助手时，可通过 USB 或已配对的 Wi-Fi 连接同步电脑端内置版本。
 
-**本版变化**　Windows 同时检测到多台设备、无法从调试服务确认连接类型时，会逐台核验头显，并检查 USB 路径或系统当前连接的设备序列号。存在冲突时仍会停止选择，避免连错设备。
+**本版变化**　安装 0.111.0 后，跨多个正式版也只需点击一次更新。应用会自动按版本顺序下载、校验并应用增量包，直到最新正式版。
 
-[GitHub 发布页](https://github.com/xiemin2161/vr-linkdesk/releases/tag/v0.110.2) · [SHA-256 校验文件](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.110.2/SHA256SUMS.txt)
+[GitHub 发布页](https://github.com/xiemin2161/vr-linkdesk/releases/tag/v0.111.0) · [SHA-256 校验文件](https://github.com/xiemin2161/vr-linkdesk/releases/download/v0.111.0/SHA256SUMS.txt)
 
 <details>
 <summary>查看六个安装包的 SHA-256</summary>
 
 ```text
-ad7ff478b531ea4aa53e1db6e40a09015c915c0c22ccf6e543a05c35dca2085c  VR-LinkDesk-macOS-arm64-0.110.2.dmg
-3ca87260a44bee64f72c862e2efd72e21f4dce64ce40d0a67688608a97cae8e8  VR-LinkDesk-Windows-x64-0.110.2-Setup.exe
-f18b57757ee3f9d9e49e2a3d284ef8fe7535fe3310ee6d5a1b9cb9d3595fc079  VR-LinkDesk-PICO-arm64-0.110.2.apk
-1c516602c4c164a3092fb2769480d79ad08255fd6ffc02af861880447ac4a6fc  VR-LinkDesk-macOS-arm64-from-0.110.1-to-0.110.2-Delta.zip
-61cb2aa75de8e83f2d2a2d652f4a9f45c24c3d86341d028ee767be0b84a175a8  VR-LinkDesk-Windows-x64-from-0.110.1-to-0.110.2-Delta.exe
-98162dd8b09e16918a499f841455b5e50e18079beac5ae722ff8b737183dc356  VR-LinkDesk-PICO-arm64-from-0.110.1-to-0.110.2-Delta.zip
+76f9404382db90dfb82835abfc35880e377f590af7b394b5c2de6ee7022b2047  VR-LinkDesk-macOS-arm64-0.111.0.dmg
+868a6ad06179fc6d850f58db9f26491e1017b6b2d567af627f1dfc99aa34a465  VR-LinkDesk-Windows-x64-0.111.0-Setup.exe
+22c31c5e1ed6c8b0ef4d1693d13a171c08ee96146f81821d6c1e6972b1585a1a  VR-LinkDesk-PICO-arm64-0.111.0.apk
+e128ef8e37018b8fc56d88f52b91438f1f41f7870ad182a35bd471933959aac7  VR-LinkDesk-macOS-arm64-from-0.110.2-to-0.111.0-Delta.zip
+be20cc2285cde1ed288b1e052bc288bc86eef90b9633a9abe4d9b76f75e6da8e  VR-LinkDesk-Windows-x64-from-0.110.2-to-0.111.0-Delta.exe
+8f7b87cf44b2b40e676eecfb22d2e940166943d7cec2f107d6c38f702bdeb141  VR-LinkDesk-PICO-arm64-from-0.110.2-to-0.111.0-Delta.zip
 ```
 
 </details>
@@ -155,13 +155,13 @@ DMG 内的 Mac 应用使用 Apple Development 签名，公证状态尚未确认�
 
 在「设置」中可检查版本、查看更新日志、设置开机启动和关闭窗口后的行为。Mac 还提供输入设备锁定与收音保护，查看输入电平需要麦克风权限。
 
-从 0.102.0 客户端开始，点击「设置」里版本号旁的「更新」，默认只下载适用于当前版本的增量包。更新会复用已安装的文件。若找不到匹配的增量包或校验失败，可主动选择完整安装包。电脑端会在安装前检查进行中的任务，失败原因可在「操作日志」查看。
+从 0.111.0 起，在「设置」点击版本号旁的更新按钮即可连续增量升级。缺包或校验失败时不会自动下载完整包。旧客户端可以[按发布顺序手动增量更新](docs/增量更新.md)。
 
 **更新需要配置代理吗？** 从 0.104.0 客户端开始，VR LinkDesk 使用系统解析出的地址直接访问 GitHub 官方更新服务，不修改系统代理、DNS 或 Hosts。版本接口受限时会尝试官方发布页。较大的安装包支持并行分段下载。网络无法访问 GitHub 时仍可能失败，下载速度取决于可用线路。旧版首次升级到 0.104.0 时仍使用旧版下载逻辑。
 
 **如何手动选择安装包？** 在 GitHub 发布页查看文件名。首次安装或跳过多个版本时，选择完整的 DMG、Setup.exe 或 APK。当前版本与增量包起始版本一致时，选择对应平台带有 `from-当前版本-to-目标版本-Delta` 的文件，先用同一发布页的 `SHA256SUMS.txt` 核对摘要。0.101.3 及更早版本的内置更新器只识别全量包。[查看各平台增量安装步骤](docs/增量更新.md)
 
-**旧版点击更新提示任务占用？** 请先结束进行中的操作再重试。若仍被拦截，退出客户端，从[下载区](#下载-01102)手动下载对应安装包。Mac 请先退出应用再替换，Windows 使用原安装目录。
+**旧版点击更新提示任务占用？** 请先结束进行中的操作再重试。若仍被拦截，退出客户端，从[下载区](#下载-01110)手动下载对应安装包。Mac 请先退出应用再替换，Windows 使用原安装目录。
 
 ![客户端设置](docs/screenshots/0.83.7/mac-settings.png)
 
@@ -169,7 +169,7 @@ DMG 内的 Mac 应用使用 Apple Development 签名，公证状态尚未确认�
 
 **只接了一台头显，为什么提示无法唯一确认 USB 设备？** 其他安卓设备也可能出现在调试列表里。客户端会逐台核验型号和序列号，再确认有线连接。键盘、鼠标和 U 盘无需拔下。若仍无法连接，请在「我的设备」刷新一次，再到「操作日志 → 连接与配对」展开本次记录，点击「复制诊断信息」。分享前请检查复制内容。[查看排障说明](docs/使用与排障.md)
 
-**PICO 4 Ultra 提示要求 API 35？** 请使用本页提供的 0.110.2 通用助手。旧版空间包要求 API 35，新版最低要求 API 30。若仍被拒绝，请在 [Issue #2](https://github.com/xiemin2161/vr-linkdesk/issues/2) 提供系统版本和脱敏后的报错。
+**PICO 4 Ultra 提示要求 API 35？** 请使用本页提供的 0.111.0 通用助手。旧版空间包要求 API 35，新版最低要求 API 30。若仍被拒绝，请在 [Issue #2](https://github.com/xiemin2161/vr-linkdesk/issues/2) 提供系统版本和脱敏后的报错。
 
 **电脑看不到头显？** 先确认数据线支持传输，再检查头显内是否授权 USB 调试。排查时只连接一台头显。
 
